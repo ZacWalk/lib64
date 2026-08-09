@@ -21,7 +21,7 @@ if(LIB8BIT_BUILD_APP)
     include(FetchContent)
     FetchContent_Declare(libdesktop
         GIT_REPOSITORY https://github.com/ZacWalk/libdesktop.git
-        GIT_TAG        98d1cfdd1b93ccede39a8423db6f2e1a84f3e694
+        GIT_TAG        8d3375e98c329ac28921797190efe800f25e7341
     )
     FetchContent_MakeAvailable(libdesktop)
 endif()
@@ -65,13 +65,13 @@ target_include_directories(lib8bit PUBLIC src)
 lib8bit_warnings(lib8bit)
 
 if(LIB8BIT_BUILD_APP)
-    platform_add_app(app8bit
+    libdesktop_add_app(app8bit
         SOURCES     app/app.cpp
         ICON        app/res/c64.ico
         DESCRIPTION "lib8bit - Commodore 64 emulator"
         OUTPUT_NAME app8bit
     )
-    target_link_libraries(app8bit PRIVATE lib8bit::lib8bit)
+    target_link_libraries(app8bit PRIVATE lib8bit::lib8bit libdesktop::ui)
     lib8bit_warnings(app8bit)
     if(MSVC)
         target_compile_options(app8bit PRIVATE /EHsc)
