@@ -1,21 +1,19 @@
 // lib64 by Zac Walker
 //
 // The C64 host is a libdesktop ui::shell application: the shell makes its
-// window, menu bar and keys. The emulator remains a byte-in/byte-out library:
-// this file owns media files, the C64 keyboard layout, presentation, menus,
-// settings and the audio clock.
+// window, menu bar and keys. The emulator remains a byte-in/byte-out library,
+// reached through its public headers alone: this file owns media files, which
+// host key stands for which C64 key, presentation, menus, settings and the
+// audio clock.
 
-#include "debug.h"
-#include "disk.h"
-#include "machine.h"
+#include "lib64/keyboard.h"
+#include "lib64/machine.h"
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/shell.h"
 #include "libdesktop/ui/test_support.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
@@ -23,46 +21,35 @@
 #include <cmath>
 #include <cstring>
 #include <cstdio>
-#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace
 {
 	constexpr std::string_view kProductName = "lib64";
-	constexpr int kFramebufferW = machine::framebuffer_width();
-	constexpr int kFramebufferH = machine::framebuffer_height();
+	constexpr int kFramebufferW = lib64::frame_width;
+	constexpr int kFramebufferH = lib64::frame_height;
 	constexpr int kSampleRate = 44100;
-	constexpr int kCyclesPerFrame = pal_cycles_per_frame;
+	constexpr int kCyclesPerFrame = lib64::pal_cycles_per_frame;
+	// The PAL frames the emulator runs a second by the wall clock, without a stream to keep its time: the PAL clock over
+	// a frame's cycles, a little over fifty.
+	constexpr double kFramesPerSecond = static_cast<double>(lib64::pal_clock_hz) / lib64::pal_cycles_per_frame;
 	constexpr size_t kMaxFileSize = 16 * 1024 * 1024;
 	constexpr int kAudioBlocks = 4;
 	// The menu bar's height before it is measured, at 100%.
 	constexpr int kMenuReserve = 32;
-
-	constexpr int kCmdOpen = 1001;
-	constexpr int kCmdReset = 1002;
-	constexpr int kCmdExit = 1003;
-	constexpr int kCmdAbout = 1004;
-	constexpr int kCmdPause = 1005;
-	constexpr int kCmdEject = 1006;
-	constexpr int kCmdKeyboard = 1007;
-	constexpr int kCmdDebug = 1008;
-	constexpr int kCmdArrowsCursor = 1010;
-	constexpr int kCmdArrowsJoy1 = 1011;
-	constexpr int kCmdArrowsJoy2 = 1012;
-
-	constexpr uint8_t kJoyUp = 0x01;
-	constexpr uint8_t kJoyDown = 0x02;
-	constexpr uint8_t kJoyLeft = 0x04;
-	constexpr uint8_t kJoyRight = 0x08;
-	constexpr uint8_t kJoyFire = 0x10;
+	// The debug panel's widest line, in characters.
+	constexpr int kPanelColumns = 31;
+	// The most frames a file's start may take - the KERNAL's boot, then typing LOAD and RUN - which is longer than the
+	// screen editor waits for what is typed.
+	constexpr int kMaxStartFrames = 600;
 
 	enum class arrow_mode
 	{
@@ -71,27 +58,20 @@ namespace
 		joystick2,
 	};
 
-	struct keypos
-	{
-		int row = 0;
-		int col = 0;
-	};
+	lib64::machine g_machine;
 
-	machine g_machine;
-
-	ui::frame_ptr g_frame;
+	ui::window_frame_ptr g_frame;
 	// The C64's picture, and beside it the debug panel's picture and the bar that sizes the panel.
 	std::shared_ptr<ui::surface_element> g_screen;
 	std::shared_ptr<ui::surface_element> g_panel;
 	ui::element_ptr g_splitter;
-	core::surface_ptr g_screen_picture;
 	core::surface_ptr g_panel_picture;
 	std::mutex g_machine_mutex;
 
 	struct frame_snapshot
 	{
 		std::vector<uint32_t> pixels = std::vector<uint32_t>(static_cast<size_t>(kFramebufferW) * kFramebufferH);
-		debug_state debug;
+		lib64::debug_snapshot debug;
 	};
 
 	std::mutex g_frame_mutex;
@@ -102,8 +82,6 @@ namespace
 	bool g_frame_fresh = false;
 
 	std::atomic<bool> g_running{true};
-	std::atomic<bool> g_worker_stop{false};
-	std::atomic<bool> g_worker_active{false};
 	std::atomic<bool> g_shutting_down{false};
 	std::atomic<bool> g_ui_tick_pending{false};
 	std::atomic<bool> g_sid_stopped_pending{false};
@@ -112,6 +90,9 @@ namespace
 	std::atomic<bool> g_audio_failure_pending{false};
 	std::atomic<bool> g_restore_sent{false};
 	bool g_headless = false;
+	// The window is out of sight - -test's, or an agent's session's unless it asks to be seen - so it is neither
+	// heard nor remembered: no audio, and the user's settings neither read nor written.
+	bool g_unseen = false;
 	std::atomic<bool> g_paused{false};
 	std::atomic<bool> g_show_debug{false};
 	std::atomic<bool> g_audio_ok{false};
@@ -123,23 +104,21 @@ namespace
 	std::atomic<int64_t> g_emu_frames{0};
 
 	std::string g_media;
+	lib64::media_kind g_media_kind = lib64::media_kind::unknown;
 	bool g_cart_inserted = false;
 	bool g_disk_inserted = false;
 	core::file_path g_start_path;
-	platform::serial_executor_ptr g_emu_executor;
+	// The emulator's own thread, which runs it a PAL frame at a time.
+	platform::worker_thread_ptr g_emulation_thread;
 
 	struct ui_settings
 	{
 		uint32_t panel_w96 = 0;
 		bool show_debug = false;
-		core::recti placement;
-		bool has_placement = false;
-		bool maximized = false;
 	};
 
-	platform::setting_file_ptr g_settings_store;
-
 	ui_settings g_settings;
+	// The user's settings are read and written: the window can be seen, and the app's folder was found.
 	bool g_settings_available = false;
 	int g_dpi = 96;
 	int g_panel_w = 0;
@@ -149,120 +128,99 @@ namespace
 	core::sizei g_client;
 	std::vector<int16_t> g_audio_scratch(4096);
 
+	// A host key held down, and the C64 key it presses.
 	struct held_key
 	{
 		char32_t key = 0;
-		std::array<keypos, 2> positions{};
-		int count = 0;
+		lib64::key c64 = {};
 	};
 
 	std::vector<held_key> g_held_keys;
 
-	int config_int(const std::string_view section, const std::string_view key, const int fallback)
-	{
-		if (!g_settings_store) return fallback;
-		std::string text;
-		if (!g_settings_store->read(section, key, text)) return fallback;
-		int value = fallback;
-		const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-		return parsed.ec == std::errc{} ? value : fallback;
-	}
-
+	// The process's settings - the debug panel's, and the window's place, which the shell keeps - are kept in the
+	// app's roaming folder, where the panel's always were. A window out of sight leaves the user's settings alone.
 	void configure_settings()
 	{
-		if (g_headless) return;
+		if (g_unseen) return;
 		const auto roaming = platform::known_path(platform::known_folder::roaming_app_data);
 		if (roaming.is_empty()) return;
 
-		g_settings_store = platform::create_ini_file_settings(roaming.combine("lib64"));
-		g_settings_available = g_settings_store != nullptr;
+		platform::use_settings_folder(roaming.combine("lib64"));
+		g_settings_available = true;
 	}
 
-	void load_ui_settings()
+	void load_ui_settings(const platform::setting_file_ptr& store)
 	{
-		if (!g_settings_available) return;
-		g_settings.panel_w96 = static_cast<uint32_t>(std::max(0, config_int("panel", "width", 0)));
-		g_settings.show_debug = config_int("panel", "visible", 0) != 0;
-
-		const auto x = config_int("window", "x", std::numeric_limits<int>::min());
-		const auto y = config_int("window", "y", std::numeric_limits<int>::min());
-		const auto width = config_int("window", "width", 0);
-		const auto height = config_int("window", "height", 0);
-		if (x != std::numeric_limits<int>::min() && y != std::numeric_limits<int>::min() && width > 0 && height > 0)
-		{
-			g_settings.placement = {x, y, x + width, y + height};
-			g_settings.has_placement = true;
-		}
-		g_settings.maximized = config_int("window", "maximized", 0) != 0;
+		if (!g_settings_available || !store) return;
+		g_settings.panel_w96 = static_cast<uint32_t>(std::max(0, store->get("panel", "width", 0)));
+		g_settings.show_debug = store->get("panel", "visible", false);
 	}
 
 	void save_settings()
 	{
 		if (!g_frame) return;
 		g_end_session_saved = true;
-		if (g_headless || !g_settings_available || !g_settings_store) return;
+		if (g_headless || !g_settings_available) return;
 
-		auto bounds = g_frame->window_bounds();
-		if (g_frame->is_maximized() && g_settings.has_placement) bounds = g_settings.placement;
-		if (bounds.width() > 0 && bounds.height() > 0)
-		{
-			g_settings_store->write("window", "x", std::to_string(bounds.left));
-			g_settings_store->write("window", "y", std::to_string(bounds.top));
-			g_settings_store->write("window", "width", std::to_string(bounds.width()));
-			g_settings_store->write("window", "height", std::to_string(bounds.height()));
-		}
-		g_settings_store->write("window", "maximized", std::to_string(g_frame->is_maximized() ? 1 : 0));
-		g_settings_store->write("panel", "width",
-		                        std::to_string(std::max(0, core::mul_div(g_panel_w, 96, std::max(1, g_dpi)))));
-		g_settings_store->write("panel", "visible", std::to_string(g_show_debug.load() ? 1 : 0));
+		const auto store = platform::settings();
+		store->write("panel", "width", std::max(0, core::mul_div(g_panel_w, 96, std::max(1, g_dpi))));
+		store->write("panel", "visible", g_show_debug.load());
 	}
 
+	// What could not be done, where something could not.
 	void report(const std::string_view message)
 	{
+		if (message.empty()) return;
 		if (g_frame)
 			platform::message_box(nullptr, message, kProductName,
 			                      {platform::message_box_buttons::ok, platform::message_box_icon::warning});
 		else platform::show_error(message);
 	}
 
-	std::vector<uint8_t> read_file(const core::file_path& path)
+	// A file's bytes, or none and why.
+	std::vector<uint8_t> read_file(const core::file_path& path, std::string& why)
 	{
 		const auto file = platform::open_file(path, platform::file_open_mode::read);
-		if (!file) return {};
+		if (!file)
+		{
+			why = "Cannot open that file.";
+			return {};
+		}
 
 		const auto size64 = file->size();
-		if (size64 == 0 || size64 > kMaxFileSize) return {};
+		if (size64 == 0 || size64 > kMaxFileSize)
+		{
+			why = size64 == 0 ? "The file is empty." : "The file is too big to be C64 media.";
+			return {};
+		}
 
 		std::vector<uint8_t> bytes(static_cast<size_t>(size64));
 		size_t offset = 0;
 		while (offset < bytes.size())
 		{
 			const auto read = file->read(bytes.data() + offset, bytes.size() - offset);
-			if (read == 0) return {};
+			if (read == 0)
+			{
+				why = "Cannot read that file.";
+				return {};
+			}
 			offset += static_cast<size_t>(read);
 		}
 		return bytes;
 	}
 
-	bool has_signature(const std::vector<uint8_t>& bytes, const std::string_view signature)
-	{
-		return bytes.size() >= signature.size() && std::memcmp(bytes.data(), signature.data(), signature.size()) == 0;
-	}
-
-	bool is_crt(const std::vector<uint8_t>& bytes)
-	{
-		return has_signature(bytes, "C64 CARTRIDGE   ");
-	}
-
-	bool is_sid(const std::vector<uint8_t>& bytes)
-	{
-		return has_signature(bytes, "PSID") || has_signature(bytes, "RSID");
-	}
-
-	bool named_like_prg(const core::file_path& path)
+	// A PRG has no signature, so lib64 takes most small files for one: only a file named as a program - a .prg, a
+	// .p00 to .p99, or a name without an extension - is started as one.
+	bool named_like_program(const core::file_path& path)
 	{
 		const auto extension = path.extension();
-		return extension.empty() || core::icmp(extension, ".prg") == 0;
+		if (extension.empty() || core::icmp(extension, ".prg") == 0) return true;
+		const auto digit = [](const char c)
+		{
+			return c >= '0' && c <= '9';
+		};
+		return extension.size() == 4 && (extension[1] == 'p' || extension[1] == 'P') && digit(extension[2]) &&
+		       digit(extension[3]);
 	}
 
 	void stop_audio();
@@ -271,64 +229,65 @@ namespace
 	void update_title();
 	void draw_panel(const ui::frame_ptr& frame);
 
-	void load_file(const core::file_path& path)
+	// A message for the user: what could not be done, and lib64's reason.
+	std::string failure(const std::string_view what, const lib64::error why)
 	{
-		const auto bytes = read_file(path);
-		if (bytes.empty())
-		{
-			report("Failed to read file.");
-			return;
-		}
+		return std::string(what) + " " + lib64::describe(why);
+	}
 
+	// What could not be started, for the message that says so.
+	std::string_view start_failure(const lib64::media_kind kind)
+	{
+		switch (kind)
+		{
+		case lib64::media_kind::sid: return "Not a valid SID file.";
+		case lib64::media_kind::cartridge: return "Not a valid CRT file.";
+		case lib64::media_kind::disk: return "The program on this disk could not be started.";
+		case lib64::media_kind::tape: return "The program on this tape could not be started.";
+		default: return "Not a valid PRG file.";
+		}
+	}
+
+	// Starts a file as File > Open and a drop do, as a user would: a disk's or a tape's first program, or a program
+	// file, loaded and run - the disk left in the drive for what the program loads later - a cartridge plugged in, a
+	// tune played. Why not, where it cannot; a file that is none of these leaves the running machine alone.
+	std::string load_file(const core::file_path& path)
+	{
 		std::string error;
+		const auto bytes = read_file(path, error);
+		if (bytes.empty()) return error;
+
+		const auto kind = lib64::identify(bytes);
+		if (kind == lib64::media_kind::unknown || (kind == lib64::media_kind::program && !named_like_program(path)))
+			return "Not a C64 program, tape, cartridge, SID tune or disk image.";
+
+		// All but a cartridge and a tune start from BASIC, which a cartridge left in would start in place of.
+		const bool from_basic = kind != lib64::media_kind::cartridge && kind != lib64::media_kind::sid;
+		const bool ejected = from_basic && g_cart_inserted;
 		bool loaded = false;
-		bool cart = g_cart_inserted;
-		bool disk = g_disk_inserted;
 
 		{
 			std::lock_guard lock(g_machine_mutex);
-			if (is_sid(bytes))
+			if (ejected) g_machine.eject_crt();
+			if (const auto started = g_machine.autostart(bytes); started)
 			{
-				loaded = g_machine.load_sid(bytes.data(), bytes.size());
-				if (!loaded) error = "Not a valid SID file.";
-			}
-			else if (is_crt(bytes))
-			{
-				loaded = g_machine.load_crt(bytes.data(), bytes.size());
-				cart = loaded;
-				if (!loaded) error = "Not a valid CRT file.";
-			}
-			else if (g_machine.insert_disk(bytes.data(), bytes.size()))
-			{
-				// Keep the image mounted after the first program starts. The KERNAL
-				// LOAD trap can then service later loads from the same bytes.
-				disk = true;
+				// The boot and the load run at once rather than at the C64's speed: nobody waits for them.
+				for (int frame = 0; frame < kMaxStartFrames && g_machine.autostarting(); ++frame)
+					g_machine.exec_frame();
 				loaded = true;
+			}
+			else if (kind == lib64::media_kind::disk && started.error() == lib64::error::not_found &&
+			         g_machine.insert_disk(bytes))
+			{
+				// A disk with no program on it goes in the drive all the same, for LOAD"$",8.
 				g_machine.reset();
 				g_machine.exec(3'000'000);
-
-				std::vector<uint8_t> prg;
-				if (!read_disk_file(bytes.data(), bytes.size(), "*", prg))
-					error = "No program found on this disk. It is still in the drive.";
-				else if (!g_machine.load_prg(prg.data(), prg.size()))
-					error = "The program on this disk could not be started.";
-			}
-			else if (!named_like_prg(path))
-			{
-				error = "Not a C64 program, cartridge, SID tune or disk image.";
-			}
-			else if (!machine::is_prg(bytes.data(), bytes.size()))
-			{
-				error = "Not a valid PRG file.";
+				loaded = true;
+				error = "No program found on this disk. It is still in the drive.";
 			}
 			else
 			{
-				// Boot first so a BASIC program is injected exactly as the old host
-				// did, rather than relying on an implementation detail of KERNAL RAM.
-				g_machine.reset();
-				g_machine.exec(3'000'000);
-				loaded = g_machine.load_prg(bytes.data(), bytes.size());
-				if (!loaded) error = "Not a valid PRG file.";
+				error = failure(start_failure(kind), started.error());
 			}
 
 			if (loaded)
@@ -339,30 +298,43 @@ namespace
 			}
 		}
 
+		if (ejected)
+		{
+			// Out whether or not what was opened started.
+			g_cart_inserted = false;
+			g_media.clear();
+			g_media_kind = lib64::media_kind::unknown;
+		}
 		if (loaded)
 		{
-			g_media_generation.fetch_add(1);
-			g_cart_inserted = cart;
-			g_disk_inserted = disk;
+			if (kind == lib64::media_kind::cartridge) g_cart_inserted = true;
+			if (kind == lib64::media_kind::disk) g_disk_inserted = true;
 			g_media = path.name();
+			g_media_kind = kind;
+		}
+		if (loaded || ejected)
+		{
+			g_media_generation.fetch_add(1);
 			update_title();
 		}
 
-		if (!error.empty()) report(error);
+		return error;
 	}
 
 	void open_dialog()
 	{
 		const std::vector<platform::file_dialog_filter> filters = {
-			{"C64 Files", "*.prg;*.crt;*.sid;*.d64;*.d71;*.d81"},
-			{"Programs", "*.prg"},
+			{"C64 Files", "*.prg;*.p00;*.t64;*.crt;*.sid;*.d64;*.d71;*.d81"},
+			{"Programs", "*.prg;*.p00"},
+			{"Tapes", "*.t64"},
 			{"Cartridges", "*.crt"},
 			{"SID Tunes", "*.sid;*.psid"},
 			{"Disk Images", "*.d64;*.d71;*.d81"},
 			{"All Files", "*.*"},
 		};
 		std::vector<core::file_path> paths;
-		if (platform::prompt_for_open_paths(nullptr, paths, filters, false) && !paths.empty()) load_file(paths.front());
+		if (platform::prompt_for_open_paths(nullptr, paths, filters, false) && !paths.empty())
+			report(load_file(paths.front()));
 	}
 
 	void release_all_keys()
@@ -391,106 +363,80 @@ namespace
 		const arrow_mode mode = g_arrow_mode.load();
 		if (mode == arrow_mode::cursor)
 		{
-			g_machine.set_joystick(1, false, false, false, false, false);
-			g_machine.set_joystick(2, false, false, false, false, false);
+			g_machine.set_joystick(1, 0);
+			g_machine.set_joystick(2, 0);
 			return;
 		}
 
 		const uint8_t bits = static_cast<uint8_t>(g_joystick.load() | g_joystick_taps.exchange(0));
 		const int port = mode == arrow_mode::joystick1 ? 1 : 2;
 		const int other = port == 1 ? 2 : 1;
-		g_machine.set_joystick(port, (bits & kJoyUp) != 0, (bits & kJoyDown) != 0, (bits & kJoyLeft) != 0,
-		                       (bits & kJoyRight) != 0, (bits & kJoyFire) != 0);
-		g_machine.set_joystick(other, false, false, false, false, false);
+		g_machine.set_joystick(port, bits);
+		g_machine.set_joystick(other, 0);
 	}
 
-	void send_keys(const keypos* positions, const int count, const bool pressed)
+	void send_key(const lib64::key c64, const bool pressed)
 	{
-		if (count <= 0) return;
 		std::lock_guard lock(g_machine_mutex);
 
 		if (g_paused.load())
 		{
 			g_machine.flush_keys();
-			for (int i = 0; i < count; ++i) g_machine.set_key(positions[i].row, positions[i].col, pressed);
+			for (const auto [row, col] : lib64::key_positions(c64)) g_machine.set_key(row, col, pressed);
 		}
 		else
 		{
-			for (int i = 0; i < count; ++i) g_machine.queue_key(positions[i].row, positions[i].col, pressed);
+			for (const auto [row, col] : lib64::key_positions(c64)) g_machine.queue_key(row, col, pressed);
 		}
 	}
 
-	// The map deliberately follows VICE's positional layout. Shifted cursor
-	// keys and function keys press the C64's left shift as a second matrix key.
-	int map_key(const unsigned int vk, keypos positions[2])
+	// The C64 key a host key stands for, by where it sits, as VICE maps them: letters and digits are themselves and
+	// the punctuation around them the C64's in the same places; Escape is RUN/STOP, Tab the Commodore key, and Up
+	// and Left the C64's shifted cursor keys.
+	std::optional<lib64::key> c64_key(const char32_t key)
 	{
-		const auto one = [&](const int row, const int col)
-		{
-			positions[0] = {row, col};
-			return 1;
-		};
-		const auto shifted = [&](const int row, const int col)
-		{
-			positions[0] = {1, 7};
-			positions[1] = {row, col};
-			return 2;
-		};
+		if ((key >= U'A' && key <= U'Z') || (key >= U'0' && key <= U'9')) return lib64::key_for_character(key);
 
-		const auto key = static_cast<char32_t>(vk);
-		// clang-format off
+		using enum lib64::key;
 		switch (key)
 		{
-		case U'A': return one(1, 2); case U'B': return one(3, 4); case U'C': return one(2, 4);
-		case U'D': return one(2, 2); case U'E': return one(1, 6); case U'F': return one(2, 5);
-		case U'G': return one(3, 2); case U'H': return one(3, 5); case U'I': return one(4, 1);
-		case U'J': return one(4, 2); case U'K': return one(4, 5); case U'L': return one(5, 2);
-		case U'M': return one(4, 4); case U'N': return one(4, 7); case U'O': return one(4, 6);
-		case U'P': return one(5, 1); case U'Q': return one(7, 6); case U'R': return one(2, 1);
-		case U'S': return one(1, 5); case U'T': return one(2, 6); case U'U': return one(3, 6);
-		case U'V': return one(3, 7); case U'W': return one(1, 1); case U'X': return one(2, 7);
-		case U'Y': return one(3, 1); case U'Z': return one(1, 4);
-		case U'1': return one(7, 0); case U'2': return one(7, 3); case U'3': return one(1, 0);
-		case U'4': return one(1, 3); case U'5': return one(2, 0); case U'6': return one(2, 3);
-		case U'7': return one(3, 0); case U'8': return one(3, 3); case U'9': return one(4, 0);
-		case U'0': return one(4, 3);
-		default: break;
+		case platform::keys::OEM_COMMA: return comma;
+		case platform::keys::OEM_PERIOD: return period;
+		case platform::keys::OEM_2: return slash;
+		case platform::keys::OEM_1: return semicolon;
+		case platform::keys::OEM_MINUS: return minus;
+		case platform::keys::OEM_PLUS: return plus;
+		case platform::keys::OEM_3: return left_arrow;
+		case platform::keys::OEM_7: return colon;
+		case platform::keys::OEM_4: return at;
+		case platform::keys::OEM_6: return asterisk;
+		case platform::keys::OEM_5:
+		case platform::keys::OEM_102: return up_arrow;
+		case platform::keys::NEXT: return equals;
+		case platform::keys::END: return pound;
+		case platform::keys::RETURN: return return_;
+		case platform::keys::SPACE: return space;
+		case platform::keys::BACK:
+		case platform::keys::DEL: return inst_del;
+		case platform::keys::SHIFT: return left_shift;
+		case platform::keys::CONTROL: return ctrl;
+		case platform::keys::TAB: return commodore;
+		case platform::keys::ESCAPE: return run_stop;
+		case platform::keys::HOME: return clr_home;
+		case platform::keys::DOWN: return cursor_down;
+		case platform::keys::RIGHT: return cursor_right;
+		case platform::keys::UP: return cursor_up;
+		case platform::keys::LEFT: return cursor_left;
+		case platform::keys::F1: return f1;
+		case platform::keys::F2: return f2;
+		case platform::keys::F3: return f3;
+		case platform::keys::F4: return f4;
+		case platform::keys::F5: return f5;
+		case platform::keys::F6: return f6;
+		case platform::keys::F7: return f7;
+		case platform::keys::F8: return f8;
+		default: return std::nullopt;
 		}
-		// clang-format on
-
-		if (key == platform::keys::OEM_COMMA) return one(5, 7);
-		if (key == platform::keys::OEM_PERIOD) return one(5, 4);
-		if (key == platform::keys::OEM_2) return one(6, 7);
-		if (key == platform::keys::OEM_1) return one(6, 2);
-		if (key == platform::keys::OEM_MINUS) return one(5, 3);
-		if (key == platform::keys::OEM_PLUS) return one(5, 0);
-		if (key == platform::keys::OEM_3) return one(7, 1);
-		if (key == platform::keys::OEM_7) return one(5, 5);
-		if (key == platform::keys::OEM_4) return one(5, 6);
-		if (key == platform::keys::OEM_6) return one(6, 1);
-		if (key == platform::keys::OEM_5 || key == platform::keys::OEM_102) return one(6, 6);
-		if (key == platform::keys::NEXT) return one(6, 5);
-		if (key == platform::keys::END) return one(6, 0);
-		if (key == platform::keys::RETURN) return one(0, 1);
-		if (key == platform::keys::SPACE) return one(7, 4);
-		if (key == platform::keys::BACK || key == platform::keys::DEL) return one(0, 0);
-		if (key == platform::keys::SHIFT) return one(1, 7);
-		if (key == platform::keys::CONTROL) return one(7, 2);
-		if (key == platform::keys::TAB) return one(7, 5);
-		if (key == platform::keys::ESCAPE) return one(7, 7);
-		if (key == platform::keys::HOME) return one(6, 3);
-		if (key == platform::keys::DOWN) return one(0, 7);
-		if (key == platform::keys::RIGHT) return one(0, 2);
-		if (key == platform::keys::UP) return shifted(0, 7);
-		if (key == platform::keys::LEFT) return shifted(0, 2);
-		if (key == platform::keys::F1) return one(0, 4);
-		if (key == platform::keys::F3) return one(0, 5);
-		if (key == platform::keys::F5) return one(0, 6);
-		if (key == platform::keys::F7) return one(0, 3);
-		if (key == platform::keys::F2) return shifted(0, 4);
-		if (key == platform::keys::F4) return shifted(0, 5);
-		if (key == platform::keys::F6) return shifted(0, 6);
-		if (key == platform::keys::F8) return shifted(0, 3);
-		return 0;
 	}
 
 	class audio_pacer
@@ -506,20 +452,17 @@ namespace
 
 		void set_stream(platform::audio_stream_ptr stream) { _stream = std::move(stream); }
 
-		[[nodiscard]] bool can_step() const { return !_stream || _stream->can_write(); }
-
 		// Checking before generate_audio is important: a full ring must not
 		// advance SID's audio clock and then silently lose that frame.
-		submit_result submit(machine& c64)
+		submit_result submit(lib64::machine& c64)
 		{
 			if (!_stream) return submit_result::no_stream;
 			if (!_stream->can_write()) return submit_result::not_ready;
 
-			const int count = c64.generate_audio(_samples.data(), static_cast<int>(_samples.size()));
-			if (count <= 0) return submit_result::submitted;
-			return _stream->write(std::span<const int16_t>(_samples.data(), static_cast<size_t>(count)))
-			           ? submit_result::submitted
-			           : submit_result::rejected;
+			const auto count = c64.generate_audio(_samples);
+			if (count == 0) return submit_result::submitted;
+			return _stream->write(std::span<const int16_t>(_samples.data(), count)) ? submit_result::submitted
+			                                                                        : submit_result::rejected;
 		}
 
 		void stop()
@@ -534,11 +477,14 @@ namespace
 
 	audio_pacer g_audio_pacer;
 	platform::audio_stream_ptr g_audio;
+	// When the emulation thread's next frame is due: whenever the stream has room for its sound while audio plays,
+	// by the wall clock otherwise. Like the stream, guarded by g_machine_mutex.
+	ui::step_pacer g_step_pacer{kFramesPerSecond};
 
 	void start_audio()
 	{
 		std::lock_guard lock(g_machine_mutex);
-		if (g_audio || g_headless) return;
+		if (g_audio || g_unseen) return;
 		if (!platform::sound_init()) return;
 
 		g_audio = platform::create_audio_stream(kSampleRate, 1, kAudioBlocks);
@@ -549,6 +495,7 @@ namespace
 		}
 
 		g_audio_pacer.set_stream(g_audio);
+		g_step_pacer.pace_by(g_audio);
 		g_sound_started = true;
 		g_audio_ok.store(true);
 		update_title();
@@ -560,6 +507,7 @@ namespace
 		if (g_audio)
 		{
 			g_audio_pacer.stop();
+			g_step_pacer.pace_by(nullptr);
 			g_audio.reset();
 			g_audio_pacer.set_stream(nullptr);
 		}
@@ -588,7 +536,11 @@ namespace
 			g_sid_playing.store(false);
 			g_media_generation.fetch_add(1);
 		}
-		if (was_sid) g_media.clear();
+		if (was_sid)
+		{
+			g_media.clear();
+			g_media_kind = lib64::media_kind::unknown;
+		}
 		update_title();
 	}
 
@@ -605,6 +557,7 @@ namespace
 		g_cart_inserted = false;
 		g_disk_inserted = false;
 		g_media.clear();
+		g_media_kind = lib64::media_kind::unknown;
 		update_title();
 	}
 
@@ -644,7 +597,7 @@ namespace
 		title += input_mode_name();
 		if (g_paused.load()) title += " - Paused";
 		if (!g_audio_ok.load()) title += " (no audio)";
-		g_frame->window_text(title);
+		g_frame->title(title);
 	}
 
 	int splitter_width()
@@ -652,20 +605,24 @@ namespace
 		return std::max(4, core::mul_div(5, g_dpi, 96));
 	}
 
+	// The debug panel's characters: the character ROM's eight pixels doubled at 100%, and multiplied again for each
+	// whole 100% the display adds, so each stays square and sharp.
 	int text_scale()
 	{
-		return std::max(2, core::mul_div(2, g_dpi, 96));
+		return std::max(2, 2 * g_dpi / 96);
 	}
 
 	int default_panel_width()
 	{
-		return 31 * 8 * text_scale() + 4 * text_scale();
+		return kPanelColumns * 8 * text_scale() + 4 * text_scale();
 	}
 
 	int panel_width(const int client_width)
 	{
 		const int max_width = std::max(0, client_width - splitter_width() - kFramebufferW);
-		const int min_width = std::min(default_panel_width(), max_width);
+		// The splitter can narrow the panel until its lines, shrinking to fit, are at the character ROM's own size,
+		// which gives the picture room for a larger whole multiple.
+		const int min_width = std::min(kPanelColumns * 8 + 2, max_width);
 		return std::clamp(g_panel_w, min_width, max_width);
 	}
 
@@ -678,7 +635,7 @@ namespace
 
 	core::color vic_color(const int index)
 	{
-		const uint32_t rgb = vic_palette[index];
+		const uint32_t rgb = lib64::palette[static_cast<size_t>(index)];
 		return core::color(core::rgba((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF));
 	}
 
@@ -734,7 +691,7 @@ namespace
 		void glyph(const int x, const int y, const uint8_t code, const uint32_t colour) const
 		{
 			const auto extent = _target.dimensions();
-			const uint8_t* const rows = rom_chars + static_cast<size_t>(code) * 8;
+			const uint8_t* const rows = lib64::character_rom().data() + static_cast<size_t>(code) * 8;
 			for (int gy = 0; gy < 8; ++gy)
 			{
 				const uint8_t bits = rows[gy];
@@ -767,11 +724,11 @@ namespace
 		int _width = 0;
 	};
 
-	void emit_debug_lines(panel_writer& writer, const debug_state& state, const int fps)
+	void emit_debug_lines(panel_writer& writer, const lib64::debug_snapshot& state, const int fps)
 	{
-		const uint32_t head = vic_palette[1];
-		const uint32_t text = vic_palette[14];
-		const uint32_t mark = vic_palette[7];
+		const uint32_t head = lib64::palette[1];
+		const uint32_t text = lib64::palette[14];
+		const uint32_t mark = lib64::palette[7];
 
 		char flags[9];
 		static constexpr char flag_names[] = "NV-BDIZC";
@@ -788,9 +745,9 @@ namespace
 
 		writer.blank();
 		writer.line(head, "DISASSEMBLY");
-		for (int i = 0; i < state.disasm_count; ++i)
+		for (int i = 0; i < state.disassembly_count; ++i)
 		{
-			const disasm_line& line = state.disasm[i];
+			const lib64::disassembly_line& line = state.disassembly[i];
 			char raw[10];
 			switch (line.length)
 			{
@@ -868,17 +825,25 @@ namespace
 		return value;
 	}
 
-	void draw_debug_panel(core::surface& target, const debug_state& state)
+	// Draws the panel's lines centred in it, at the largest scale up to text_scale at which all of them fit, so a small
+	// window shows them smaller rather than cut off. Answers that scale.
+	int draw_debug_panel(core::surface& target, const lib64::debug_snapshot& state)
 	{
 		const auto extent = target.dimensions();
-		const int scale = text_scale();
-		panel_writer measure(target, 0, 0, extent.cx, extent.cy, scale, true);
-		emit_debug_lines(measure, state, emulated_fps());
+		const int fps = emulated_fps();
+		panel_writer measure(target, 0, 0, extent.cx, extent.cy, 1, true);
+		emit_debug_lines(measure, state, fps);
 
-		const int x = std::max(scale, (extent.cx - measure.width()) / 2);
-		const int y = std::max(scale, (extent.cy - measure.height()) / 2);
+		// Fitted to the widest line the panel can show, not this frame's widest, so the scale holds as the lines change.
+		const int width = std::max(measure.width(), kPanelColumns * 8);
+		int scale = text_scale();
+		while (scale > 1 && ((width + 2) * scale > extent.cx || (measure.height() + 2) * scale > extent.cy)) --scale;
+
+		const int x = std::max(scale, (extent.cx - measure.width() * scale) / 2);
+		const int y = std::max(scale, (extent.cy - measure.height() * scale) / 2);
 		panel_writer draw(target, x, y, extent.cx, extent.cy, scale);
-		emit_debug_lines(draw, state, emulated_fps());
+		emit_debug_lines(draw, state, fps);
+		return scale;
 	}
 
 	// The debug panel is a picture of its own, the panel's size, drawn again with each frame and each layout.
@@ -890,20 +855,21 @@ namespace
 		if (!g_panel_picture || g_panel_picture->dimensions() != extent)
 		{
 			g_panel_picture = std::make_shared<core::surface>();
-			g_panel_picture->alloc(extent, core::texture_format::RGB);
+			g_panel_picture->alloc(extent, core::pixel_format::bgrx8);
 		}
 
 		for (int y = 0; y < extent.cy; ++y)
-			std::fill_n(reinterpret_cast<uint32_t*>(g_panel_picture->pixels_line(y)), extent.cx, vic_palette[6]);
+			std::fill_n(reinterpret_cast<uint32_t*>(g_panel_picture->pixels_line(y)), extent.cx, lib64::palette[6]);
 		draw_debug_panel(*g_panel_picture, g_frames[g_frame_read].debug);
 		g_panel->present(g_panel_picture, frame);
 	}
 
-	// The newest frame the worker published goes into the screen's picture: its texture is updated in place and
-	// only the picture is presented again, as is the debug panel beside it.
+	// The newest frame the worker published is presented as the screen's picture, which the element copies into a
+	// surface of its own: its texture is updated in place and only the picture is presented again, as is the debug
+	// panel beside it.
 	void present_frame()
 	{
-		if (!g_frame || !g_screen || !g_screen_picture) return;
+		if (!g_frame || !g_screen) return;
 		{
 			std::lock_guard lock(g_frame_mutex);
 			if (!g_frame_fresh) return;
@@ -911,13 +877,8 @@ namespace
 			g_frame_fresh = false;
 		}
 
-		const auto& pixels = g_frames[g_frame_read].pixels;
-		for (int y = 0; y < kFramebufferH; ++y)
-		{
-			std::memcpy(g_screen_picture->pixels_line(y), pixels.data() + static_cast<size_t>(y) * kFramebufferW,
-			            static_cast<size_t>(kFramebufferW) * sizeof(uint32_t));
-		}
-		g_screen->present(g_screen_picture, g_frame);
+		g_screen->present(core::packed_view(g_frames[g_frame_read].pixels.data(), kFramebufferW, kFramebufferH),
+		                  g_frame);
 		draw_panel(g_frame);
 	}
 
@@ -937,6 +898,7 @@ namespace
 			if (g_sid_stopped_pending.exchange(false) && g_sid_stopped_generation.load() == g_media_generation.load())
 			{
 				g_media.clear();
+				g_media_kind = lib64::media_kind::unknown;
 				update_title();
 			}
 			if (g_audio_failure_pending.exchange(false)) update_title();
@@ -944,134 +906,129 @@ namespace
 		});
 	}
 
+	// With the machine held: the stream refused a block it had room for, so the frames keep the wall clock's time
+	// from now, silent.
 	void audio_fallback_after_rejection()
 	{
 		if (!g_audio_ok.exchange(false)) return;
 		g_audio_pacer.stop();
+		g_step_pacer.pace_by(nullptr);
 		g_audio_failure_pending.store(true);
 		std::fprintf(stderr, "lib64: audio stream rejected a PCM block; falling back to wall-clock pacing\n");
 	}
 
-	void emulation_worker()
+	// Runs one PAL frame and hands it to the UI thread: false, running none, once the thread is stopping.
+	bool emulate_frame(const platform::worker_thread& self)
 	{
-		auto next_frame = platform::monotonic_seconds();
-
-		while (!g_worker_stop.load())
+		frame_snapshot& target = g_frames[g_frame_write];
+		audio_pacer::submit_result audio_result = audio_pacer::submit_result::no_stream;
+		bool sid_stopped = false;
 		{
+			std::lock_guard lock(g_machine_mutex);
+			if (self.stopping()) return false;
+
+			const bool audio = g_audio_ok.load();
+			apply_joystick();
+			// To the end of the frame, so the picture is a whole one after the boot's odd-length run too.
+			g_machine.exec_frame();
+			if (audio)
+			{
+				audio_result = g_audio_pacer.submit(g_machine);
+				if (audio_result == audio_pacer::submit_result::not_ready ||
+				    audio_result == audio_pacer::submit_result::no_stream)
+				{
+					// The pre-flight check and write are intentionally separate
+					// public operations. If capacity changed between them,
+					// consume this frame's SID span before switching clocks.
+					(void)g_machine.generate_audio(g_audio_scratch);
+				}
+			}
+			else
+			{
+				(void)g_machine.generate_audio(g_audio_scratch);
+				audio_result = audio_pacer::submit_result::submitted;
+			}
+
+			if (audio && audio_result != audio_pacer::submit_result::submitted) audio_fallback_after_rejection();
+
+			std::memcpy(target.pixels.data(), g_machine.framebuffer().data(), target.pixels.size() * sizeof(uint32_t));
+			if (g_show_debug.load()) target.debug = g_machine.capture_debug();
+			if (g_sid_playing.load() && !g_machine.sid_player_active())
+			{
+				g_sid_playing.store(false);
+				g_sid_stopped_generation.store(g_media_generation.load());
+				sid_stopped = true;
+			}
+		}
+
+		{
+			std::lock_guard lock(g_frame_mutex);
+			std::swap(g_frame_write, g_frame_ready);
+			g_frame_fresh = true;
+		}
+		g_emu_frames.fetch_add(1);
+		if (sid_stopped) g_sid_stopped_pending.store(true);
+		request_ui_tick();
+		return true;
+	}
+
+	// The emulation thread runs a frame whenever the step pacer says one is due: while audio plays, whenever the
+	// stream has room for the frame's sound, so the sound card's clock keeps the C64's time; otherwise 50 a second by
+	// the wall clock. -test's frames run one after another, each leaving the UI thread a moment at the machine. Paused,
+	// it waits, and the time it stood still is not caught up after.
+	void emulation_loop(platform::worker_thread& self)
+	{
+		auto previous = core::now();
+		auto paused = false;
+
+		while (!self.stopping())
+		{
+			const auto now = core::now();
+			const auto elapsed = now - std::exchange(previous, now);
+
 			if (g_paused.load())
 			{
-				sleep_ms(10);
-				next_frame = platform::monotonic_seconds();
+				paused = true;
+				self.wait(std::chrono::milliseconds(10));
 				continue;
 			}
 
-			const bool audio = g_audio_ok.load();
-			if (audio)
-			{
-				bool can_step = false;
-				{
-					std::lock_guard lock(g_machine_mutex);
-					can_step = g_audio_pacer.can_step();
-				}
-				if (!can_step)
-				{
-					sleep_ms(1);
-					continue;
-				}
-			}
-			else if (!g_headless)
-			{
-				constexpr double period = 1.0 / 50.0;
-				const double now = platform::monotonic_seconds();
-				if (now - next_frame < period)
-				{
-					sleep_ms(1);
-					continue;
-				}
-				next_frame += period;
-				if (now - next_frame > period * 4) next_frame = now;
-			}
-
-			frame_snapshot& target = g_frames[g_frame_write];
-			audio_pacer::submit_result audio_result = audio_pacer::submit_result::no_stream;
-			bool sid_stopped = false;
+			auto due = 1;
+			auto until_due = std::chrono::milliseconds(1);
+			if (!g_headless)
 			{
 				std::lock_guard lock(g_machine_mutex);
-				if (g_worker_stop.load()) break;
-
-				apply_joystick();
-				g_machine.exec(kCyclesPerFrame);
-				if (audio)
-				{
-					audio_result = g_audio_pacer.submit(g_machine);
-					if (audio_result == audio_pacer::submit_result::not_ready ||
-					    audio_result == audio_pacer::submit_result::no_stream)
-					{
-						// The pre-flight check and write are intentionally separate
-						// public operations. If capacity changed between them,
-						// consume this frame's SID span before switching clocks.
-						g_machine.generate_audio(g_audio_scratch.data(), static_cast<int>(g_audio_scratch.size()));
-					}
-				}
-				else
-				{
-					g_machine.generate_audio(g_audio_scratch.data(), static_cast<int>(g_audio_scratch.size()));
-					audio_result = audio_pacer::submit_result::submitted;
-				}
-
-				if (audio && audio_result != audio_pacer::submit_result::submitted) audio_fallback_after_rejection();
-
-				std::memcpy(target.pixels.data(), g_machine.framebuffer(), target.pixels.size() * sizeof(uint32_t));
-				if (g_show_debug.load()) g_machine.capture_debug(target.debug);
-				if (g_sid_playing.load() && !g_machine.sid_player_active())
-				{
-					g_sid_playing.store(false);
-					g_sid_stopped_generation.store(g_media_generation.load());
-					sid_stopped = true;
-				}
+				if (std::exchange(paused, false)) g_step_pacer.restart();
+				due = g_step_pacer.due(elapsed);
+				until_due = g_step_pacer.wait();
 			}
 
-			{
-				std::lock_guard lock(g_frame_mutex);
-				std::swap(g_frame_write, g_frame_ready);
-				g_frame_fresh = true;
-			}
-			g_emu_frames.fetch_add(1);
-			if (sid_stopped) g_sid_stopped_pending.store(true);
-			request_ui_tick();
-			if (!audio && g_headless) sleep_ms(1);
+			for (auto i = 0; i < due; ++i)
+				if (!emulate_frame(self)) return;
+
+			if (due == 0 || g_headless) self.wait(until_due);
 		}
-
-		g_worker_active.store(false);
 	}
 
 	bool start_emulation_worker()
 	{
-		if (g_emu_executor) return true;
+		if (g_emulation_thread) return true;
 
-		g_worker_stop.store(false);
-		g_worker_active.store(true);
-		g_emu_executor = platform::create_serial_executor("lib64-emulator");
-		if (!g_emu_executor || !g_emu_executor->post(emulation_worker))
+		g_emulation_thread = platform::start_thread("lib64-emulator", emulation_loop);
+		if (!g_emulation_thread)
 		{
 			std::fprintf(stderr, "lib64: could not start the emulation worker\n");
-			if (g_emu_executor) g_emu_executor->stop();
-			g_emu_executor.reset();
-			g_worker_active.store(false);
 			return false;
 		}
 		return true;
 	}
 
+	// Asks the emulation thread to end, and waits until it has.
 	void stop_emulation_worker()
 	{
-		g_worker_stop.store(true);
-		if (g_emu_executor)
-		{
-			g_emu_executor->stop();
-			g_emu_executor.reset();
-		}
-		g_worker_active.store(false);
+		if (!g_emulation_thread) return;
+		g_emulation_thread->stop();
+		g_emulation_thread.reset();
 	}
 
 	// What the shell shows below the menu bar: the C64's picture, and to its right, when the debug panel is shown,
@@ -1132,7 +1089,7 @@ namespace
 			if (g_held_keys[i].key != key) continue;
 			const auto held = g_held_keys[i];
 			g_held_keys.erase(g_held_keys.begin() + static_cast<ptrdiff_t>(i));
-			send_keys(held.positions.data(), held.count, false);
+			send_key(held.c64, false);
 			return;
 		}
 	}
@@ -1140,32 +1097,75 @@ namespace
 	void release_joystick_key(const char32_t key)
 	{
 		uint8_t bit = 0;
-		if (key == platform::keys::UP) bit = kJoyUp;
-		else if (key == platform::keys::DOWN) bit = kJoyDown;
-		else if (key == platform::keys::LEFT) bit = kJoyLeft;
-		else if (key == platform::keys::RIGHT) bit = kJoyRight;
-		else if (key == platform::keys::SPACE) bit = kJoyFire;
+		if (key == platform::keys::UP) bit = lib64::joystick_up;
+		else if (key == platform::keys::DOWN) bit = lib64::joystick_down;
+		else if (key == platform::keys::LEFT) bit = lib64::joystick_left;
+		else if (key == platform::keys::RIGHT) bit = lib64::joystick_right;
+		else if (key == platform::keys::SPACE) bit = lib64::joystick_fire;
 		if (bit) g_joystick.fetch_and(static_cast<uint8_t>(~bit));
 	}
 
-	ui::command_ptr make_command(const std::string_view text, std::function<void()> invoke = {},
-	                             const bool checked = false, const bool enabled = true, const char32_t key = 0,
-	                             const uint32_t key_state = 0)
+	// The id names the command to an agent's command_run, whatever its text says: its menu's path, file_open. A row
+	// given a checked state is checkable, checked or not.
+	ui::command_ptr make_command(const std::string_view id, const std::string_view text,
+	                             std::function<void()> invoke = {}, const std::optional<bool> checked = {},
+	                             const bool enabled = true, const char32_t key = 0, const uint32_t key_state = 0)
 	{
 		auto result = std::make_shared<ui::command>();
+		result->id = id;
 		result->text = text;
 		result->invoke = std::move(invoke);
-		result->checked = checked;
-		result->checkable = checked;
+		result->checked = checked.value_or(false);
+		result->checkable = checked.has_value();
 		result->enable = enabled;
-		if (key != 0)
-		{
-			result->kba.push_back({key, key_state});
-			result->keyboard_accelerator_text = platform::format_keyboard_accelerator(result->kba);
-		}
+		if (key != 0) result->accelerators.push_back({key, key_state});
 		return result;
 	}
 
+	void show_keyboard_help()
+	{
+		platform::message_box(nullptr,
+		                      "Emulated C64 keys\n\n"
+		                      "Keys are mapped by position, so Shift types the C64's own shifted symbols.\n\n"
+		                      "Esc: RUN/STOP\n"
+		                      "Page Up: RESTORE (with Esc held: RUN/STOP+RESTORE)\n"
+		                      "Tab: the Commodore key\n"
+		                      "Ctrl: CTRL\n"
+		                      "` (backtick): left arrow\n"
+		                      "Home: CLR/HOME\n"
+		                      "Backspace or Delete: INST/DEL\n"
+		                      "' (quote): colon\n"
+		                      "[ and ]: @ and *\n"
+		                      "\\ (backslash): up arrow\n"
+		                      "Page Down: equals sign\n"
+		                      "End: pound sign\n"
+		                      "F1 to F8: the C64's function keys\n"
+		                      "Arrow keys: the cursor keys, or a joystick (Input menu)\n"
+		                      "Space: space, and fire with a joystick\n\n"
+		                      "Shortcuts\n\n"
+		                      "Ctrl+O: open a file\n"
+		                      "Ctrl+E: eject media\n"
+		                      "Ctrl+R: reset, leaving media in\n"
+		                      "F9: pause or resume\n"
+		                      "F11: show or hide the debug panel\n"
+		                      "F12: about lib64",
+		                      kProductName, {platform::message_box_buttons::ok, platform::message_box_icon::info});
+	}
+
+	void show_about()
+	{
+		platform::message_box(nullptr,
+		                      "lib64\n\nA Commodore 64 emulator.\n\n"
+		                      "Open or drop a .PRG, .P00, .T64, .CRT, .SID, .D64, .D71 or .D81 file, "
+		                      "or pass one on the command line.\n"
+		                      "A .SID tune opens in a player screen: 1-9 select a sub-tune "
+		                      "and X stops playback.\n"
+		                      "Use the Input menu to point the arrow keys at the C64 cursor "
+		                      "keys or at joystick port 1 or 2.",
+		                      kProductName, {platform::message_box_buttons::ok, platform::message_box_icon::info});
+	}
+
+	// Files first, then what the machine does, its input and view, and help last.
 	std::vector<ui::command_ptr> build_menu()
 	{
 		const auto ctrl = platform::keyboard_accelerator_t::control;
@@ -1174,15 +1174,23 @@ namespace
 		file->menu = [ctrl]
 		{
 			std::vector<ui::command_ptr> result;
-			result.emplace_back(make_command("&Open...", open_dialog, false, true, U'O', ctrl));
-			result.emplace_back(make_command("&Pause", toggle_pause, g_paused.load(), true, platform::keys::F9, 0));
+			result.emplace_back(make_command("file_open", "&Open...", open_dialog, {}, true, U'O', ctrl));
+			result.emplace_back(make_command("file_eject_media", "&Eject Media", eject_media, {},
+			                                 g_cart_inserted || g_disk_inserted, U'E', ctrl));
 			result.emplace_back(nullptr);
-			result.emplace_back(make_command("&Reset (Keeps Cartridge)", reset_machine, false, true, U'R', ctrl));
-			result.emplace_back(
-				make_command("&Eject Media", eject_media, false, g_cart_inserted || g_disk_inserted, U'E', ctrl));
-			result.emplace_back(nullptr);
-			result.emplace_back(make_command("E&xit", close_app));
+			result.emplace_back(make_command("file_exit", "E&xit", close_app));
 			return result;
+		};
+
+		// A reset leaves a disk and a cartridge in, as the C64's power switch does.
+		auto machine_menu = std::make_shared<ui::command>();
+		machine_menu->text = "&Machine";
+		machine_menu->menu = [ctrl]
+		{
+			return std::vector<ui::command_ptr>{
+				make_command("machine_reset", "&Reset", reset_machine, {}, true, U'R', ctrl),
+				make_command("machine_pause", "&Pause", toggle_pause, g_paused.load(), true, platform::keys::F9),
+			};
 		};
 
 		auto input = std::make_shared<ui::command>();
@@ -1190,11 +1198,11 @@ namespace
 		input->menu = []
 		{
 			return std::vector<ui::command_ptr>{
-				make_command("&Cursor Keys", [] { set_arrow_mode(arrow_mode::cursor); },
+				make_command("input_cursor_keys", "&Cursor Keys", [] { set_arrow_mode(arrow_mode::cursor); },
 			                 g_arrow_mode.load() == arrow_mode::cursor),
-				make_command("Joystick &1", [] { set_arrow_mode(arrow_mode::joystick1); },
+				make_command("input_joystick_1", "Joystick &1", [] { set_arrow_mode(arrow_mode::joystick1); },
 			                 g_arrow_mode.load() == arrow_mode::joystick1),
-				make_command("Joystick &2", [] { set_arrow_mode(arrow_mode::joystick2); },
+				make_command("input_joystick_2", "Joystick &2", [] { set_arrow_mode(arrow_mode::joystick2); },
 			                 g_arrow_mode.load() == arrow_mode::joystick2),
 			};
 		};
@@ -1203,7 +1211,7 @@ namespace
 		view->text = "&View";
 		view->menu = []
 		{
-			return std::vector<ui::command_ptr>{make_command("&Debug Panel", []
+			return std::vector<ui::command_ptr>{make_command("view_debug_panel", "&Debug Panel", []
 			{
 				g_show_debug.store(!g_show_debug.load());
 				if (g_frame)
@@ -1218,53 +1226,136 @@ namespace
 		help->text = "&Help";
 		help->menu = []
 		{
-			std::vector<ui::command_ptr> result;
-			result.emplace_back(make_command("&Keyboard...", []
-			{
-				platform::message_box(nullptr,
-				                      "Emulated C64 keys\n\n"
-				                      "Keys are mapped by position, so Shift types the C64's own shifted symbols.\n\n"
-				                      "Esc\tRUN/STOP\n"
-				                      "Page Up\tRESTORE (with Esc held: RUN/STOP+RESTORE)\n"
-				                      "Tab\tCommodore key\n"
-				                      "` (backtick)\tLeft arrow\n"
-				                      "Home\tCLR/HOME\n"
-				                      "Backspace, Delete\tINST/DEL\n"
-				                      "' (quote)\t:\n"
-				                      "[  ]\t@  *\n"
-				                      "\\ (backslash)\tUp arrow\n"
-				                      "Page Down\t=\n"
-				                      "End\tpound\n"
-				                      "F1 - F8\tC64 function keys\n"
-				                      "Arrow keys\tCursor keys, or the Input menu's joystick\n"
-				                      "Space\tSpace bar, and joystick fire in joystick mode\n\n"
-				                      "Host shortcuts\n\n"
-				                      "Ctrl+O\tOpen a file\n"
-				                      "Ctrl+R\tReset (the cartridge stays inserted)\n"
-				                      "Ctrl+E\tEject media\n"
-				                      "F9\tPause / resume\n"
-				                      "F11\tShow / hide the debug panel\n"
-				                      "F12\tAbout",
-				                      kProductName,
-				                      {platform::message_box_buttons::ok, platform::message_box_icon::info});
-			}, false, true));
-			result.emplace_back(make_command("&About...", []
-			{
-				platform::message_box(nullptr,
-				                      "lib64\n\nA Commodore 64 emulator.\n\n"
-				                      "Open or drop a .PRG, .CRT, .SID, .D64, .D71 or .D81 file, "
-				                      "or pass one on the command line.\n"
-				                      "A .SID tune opens in a player screen: 1-9 select a sub-tune "
-				                      "and X stops playback.\n"
-				                      "Use the Input menu to point the arrow keys at the C64 cursor "
-				                      "keys or at joystick port 1 or 2.",
-				                      kProductName,
-				                      {platform::message_box_buttons::ok, platform::message_box_icon::info});
-			}, false, true, platform::keys::F12));
-			return result;
+			return std::vector<ui::command_ptr>{
+				make_command("help_keyboard", "&Keyboard...", show_keyboard_help),
+				make_command("help_about", "&About...", show_about, {}, true, platform::keys::F12),
+			};
 		};
 
-		return {std::move(file), std::move(input), std::move(view), std::move(help)};
+		return {std::move(file), std::move(machine_menu), std::move(input), std::move(view), std::move(help)};
+	}
+
+	// What an agent's session adds to the generic tools: opening media, which no file picker does in a session, and
+	// typing characters at the screen editor. ui_input's keys reach the C64 by position, as the host's keyboard does,
+	// so its press steps type the C64's own symbols on a US keyboard's keys - '(' for '*', '[' for '"' - and a line of
+	// BASIC needs the characters themselves.
+	void add_agent_tools(ui::agent_host& host)
+	{
+		core::mcp::tool open;
+		open.name = "c64_open";
+		open.title = "Open C64 media";
+		open.description =
+			"Starts a .prg, .p00, .t64, .crt, .sid, .d64, .d71 or .d81 file as File > Open and a drop "
+			"do: a program, or a disk's or a tape's first program, loads and runs, a cartridge starts and "
+			"a tune plays.";
+		open.input_schema =
+			R"({"type":"object","properties":{"path":{"type":"string","description":"The full path of the file"}},"required":["path"],"additionalProperties":false})";
+		open.handler = [](const core::mcp::call_ptr& call)
+		{
+			const auto path = call->text("path");
+			const auto why = load_file(core::file_path(path));
+			call->finish(why.empty() ? core::mcp::tool_result::text("Started " + path)
+			                         : core::mcp::tool_result::error(why));
+		};
+		host.add(std::move(open), ui::agent_tier::read, true);
+
+		core::mcp::tool type;
+		type.name = "c64_type";
+		type.title = "Type at the C64's screen editor";
+		type.description = "Types text into the KERNAL's keyboard buffer as the screen editor asks for keys - at "
+						   "BASIC's READY. or an INPUT - with a line break as RETURN and lower case typed as the C64's "
+						   "upper case. Answers once the screen editor has taken it, or after five seconds of the "
+						   "machine's time has dropped what it did not ask for. ui_input's key and press steps reach "
+						   "the C64's keys by position, as a host keyboard does, so a program that reads the "
+						   "keyboard itself - a game - takes those instead.";
+		type.input_schema =
+			R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})";
+		type.handler = [&host](const core::mcp::call_ptr& call)
+		{
+			// \r\n, \r and \n each end a line, which PETSCII ends with $0D.
+			std::string lines;
+			const auto text = call->text("text");
+			for (size_t i = 0; i < text.size(); ++i)
+			{
+				if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') continue;
+				lines += text[i] == '\n' ? '\r' : text[i];
+			}
+
+			const auto petscii = lib64::to_petscii(lines);
+			{
+				std::lock_guard lock(g_machine_mutex);
+				g_machine.type_text(petscii);
+			}
+
+			const auto taken = []
+			{
+				std::lock_guard lock(g_machine_mutex);
+				return !g_machine.autostarting();
+			};
+			const auto answer = [count = petscii.size()](const bool typed)
+			{
+				return typed ? core::mcp::tool_result::text("Done: " + std::to_string(count) +
+				                                            " characters, as many as the screen editor asked for.")
+				             : core::mcp::tool_result::error(
+								   "The C64 has not taken the text: it is paused, and Machine > Pause carries on.");
+			};
+			host.answer_when(call, "c64_type", taken, 0.0, 10.0, false, answer);
+		};
+		host.add(std::move(type), ui::agent_tier::read, true);
+	}
+
+	const char* media_kind_name(const lib64::media_kind kind)
+	{
+		switch (kind)
+		{
+		case lib64::media_kind::disk: return "disk";
+		case lib64::media_kind::tape: return "tape";
+		case lib64::media_kind::cartridge: return "cartridge";
+		case lib64::media_kind::program: return "program";
+		case lib64::media_kind::sid: return "tune";
+		default: return "";
+		}
+	}
+
+	// A screen code as text in the character set the VIC shows - upper case and graphics, or lower and upper case -
+	// as lib64's listings write one: letters, digits and punctuation, and graphics as blanks. Reverse video reads as
+	// what it reverses.
+	char screen_text(const uint8_t code, const bool lower_case)
+	{
+		const auto c = static_cast<uint8_t>(code & 0x7F);
+		if (c == 0x00) return '@';
+		if (c <= 0x1A) return static_cast<char>((lower_case ? 'a' : 'A') + c - 1);
+		if (c >= 0x20 && c < 0x40) return static_cast<char>(c);
+		if (lower_case && c >= 0x41 && c <= 0x5A) return static_cast<char>('A' + c - 0x41);
+		return ' ';
+	}
+
+	// The C64's text screen, a line for each row with what ends them blank left off; empty while the VIC shows a
+	// bitmap.
+	std::string screen_lines()
+	{
+		std::lock_guard lock(g_machine_mutex);
+		const auto state = g_machine.capture_debug();
+		const std::string_view mode = state.mode;
+		if (mode != "TEXT" && mode != "MC TEXT" && mode != "ECM TEXT") return {};
+
+		// Extended colour takes a character's top two bits for its background.
+		const uint8_t mask = mode == "ECM TEXT" ? 0x3F : 0xFF;
+		const bool lower_case = (state.mem_ptr & 0x02) != 0;
+		std::string text;
+		for (int row = 0; row < 25; ++row)
+		{
+			std::string line;
+			for (int column = 0; column < 40; ++column)
+			{
+				const auto address = static_cast<uint16_t>(state.screen_base + row * 40 + column);
+				line += screen_text(static_cast<uint8_t>(g_machine.peek(address) & mask), lower_case);
+			}
+			while (!line.empty() && line.back() == ' ') line.pop_back();
+			text += line + '\n';
+		}
+		while (!text.empty() && text.back() == '\n') text.pop_back();
+		return text;
 	}
 
 	class lib64_app final : public ui::shell
@@ -1289,11 +1380,11 @@ namespace
 			if (g_arrow_mode.load() != arrow_mode::cursor)
 			{
 				uint8_t bit = 0;
-				if (key == platform::keys::UP) bit = kJoyUp;
-				else if (key == platform::keys::DOWN) bit = kJoyDown;
-				else if (key == platform::keys::LEFT) bit = kJoyLeft;
-				else if (key == platform::keys::RIGHT) bit = kJoyRight;
-				else if (key == platform::keys::SPACE) bit = kJoyFire;
+				if (key == platform::keys::UP) bit = lib64::joystick_up;
+				else if (key == platform::keys::DOWN) bit = lib64::joystick_down;
+				else if (key == platform::keys::LEFT) bit = lib64::joystick_left;
+				else if (key == platform::keys::RIGHT) bit = lib64::joystick_right;
+				else if (key == platform::keys::SPACE) bit = lib64::joystick_fire;
 
 				if (bit)
 				{
@@ -1303,18 +1394,13 @@ namespace
 				}
 			}
 
-			keypos positions[2];
-			const auto count = map_key(static_cast<unsigned int>(key), positions);
-			if (count <= 0) return false;
+			const auto c64 = c64_key(key);
+			if (!c64) return false;
 			for (const auto& held : g_held_keys)
 				if (held.key == key) return true;
 
-			held_key held;
-			held.key = key;
-			held.count = count;
-			for (int i = 0; i < count; ++i) held.positions[static_cast<size_t>(i)] = positions[i];
-			g_held_keys.emplace_back(held);
-			send_keys(positions, count, true);
+			g_held_keys.push_back({key, *c64});
+			send_key(*c64, true);
 			return true;
 		}
 
@@ -1330,8 +1416,6 @@ namespace
 			options.accepts_drops = true;
 			// A tune plays on, and a game runs on, behind a minimized window.
 			options.run_minimized = true;
-			// Placement is kept with the debug panel's settings, under the historical keys of the app's own INI.
-			options.remember_placement = false;
 			return options;
 		}
 
@@ -1339,9 +1423,10 @@ namespace
 		{
 			g_headless = false;
 			g_start_path.clear();
+			ui::agent_command_line agent_switches;
 			for (const auto part : core::split(core::trim(command_line), true, core::is_white_space))
 			{
-				if (part.empty()) continue;
+				if (part.empty() || agent_switches.read(part)) continue;
 				if (core::icmp(part, "-test") == 0 || core::icmp(part, "/test") == 0)
 				{
 					g_headless = true;
@@ -1355,17 +1440,19 @@ namespace
 			auto& options = initial_options();
 			options.offscreen = g_headless;
 			options.gpu = !g_headless;
-			return false;
+			// -mcp serves the window to an agent, out of sight unless -mcp-ui:visible asks for it, and -tool: calls one
+			// of its tools.
+			const auto console = serve_agent(command_line);
+			g_unseen = options.offscreen;
+			// Before run reads the settings, which then come from the app's folder.
+			configure_settings();
+			if (agent()) add_agent_tools(*agent());
+			return console;
 		}
 
-		bool load_settings(const platform::setting_file_ptr&) override
+		bool load_settings(const platform::setting_file_ptr& store) override
 		{
-			// The host keeps the historical roaming INI path rather than the process-wide store.
-			if (!g_headless)
-			{
-				configure_settings();
-				load_ui_settings();
-			}
+			load_ui_settings(store);
 			g_show_debug.store(g_headless || g_settings.show_debug);
 
 			// The shell scales these from 100%. The least client holds the picture at its own pixels at any scale,
@@ -1385,43 +1472,85 @@ namespace
 
 		std::vector<ui::command_ptr> make_menus() override { return build_menu(); }
 
+		// Exit would end the session, so it is the watching user's alone.
+		std::vector<ui::agent_command> agent_commands() override
+		{
+			auto commands = shell::agent_commands();
+			for (auto& c : commands)
+			{
+				if (c.name != "file_exit") continue;
+				c.need = ui::agent_tier::refused;
+				c.why = "ends the session: close the session's input instead";
+				c.user_may_run = true;
+			}
+			return commands;
+		}
+
+		// What ui_state and the tools that act say the window shows: what the title says, what is in the drive and
+		// the port, a tune's sub-tune, and in a text mode the screen's text, which ui_state reads out too.
+		std::string agent_view(core::json::writer& json, const size_t listed) override
+		{
+			const auto mode = g_arrow_mode.load();
+			const char* arrows = mode == arrow_mode::cursor      ? "cursor keys"
+			                     : mode == arrow_mode::joystick1 ? "joystick 1"
+			                                                     : "joystick 2";
+			json.text("media", g_media).text("kind", media_kind_name(g_media_kind));
+			json.boolean("disk", g_disk_inserted).boolean("cartridge", g_cart_inserted).text("arrow_keys", arrows);
+			json.boolean("paused", g_paused.load()).boolean("debug_panel", g_show_debug.load());
+			json.boolean("audio", g_audio_ok.load());
+
+			std::string text = g_media.empty() ? "No media" : g_media + " (" + media_kind_name(g_media_kind) + ")";
+			if (g_sid_playing.load())
+			{
+				int song = 0, songs = 0;
+				{
+					std::lock_guard lock(g_machine_mutex);
+					song = g_machine.sid_song();
+					songs = g_machine.sid_song_count();
+				}
+				json.integer("song", song).integer("songs", songs);
+				text += ", sub-tune " + std::to_string(song) + " of " + std::to_string(songs);
+			}
+			text += std::string(", arrow keys as ") + arrows;
+			if (g_paused.load()) text += ", paused";
+
+			if (const auto screen = screen_lines(); !screen.empty())
+			{
+				json.text("screen", screen);
+				if (listed > 0) text += ". The screen:\n" + screen;
+			}
+			return text;
+		}
+
 		ui::element_ptr make_content() override
 		{
 			g_screen = std::make_shared<ui::surface_element>(ui::surface_element::style{.whole_multiples = true});
 			g_splitter = std::make_shared<ui::canvas_element>([](render::draw_context& dc, const core::recti bounds)
 			{ dc.draw_rect(bounds, vic_color(11)); });
 			g_panel = std::make_shared<ui::surface_element>(ui::surface_element::style{.background = vic_color(6)});
-			g_screen_picture = std::make_shared<core::surface>();
-			g_screen_picture->alloc({kFramebufferW, kFramebufferH}, core::texture_format::RGB);
 			return std::make_shared<screen_layout>();
 		}
 
 		bool start(std::string_view) override
 		{
-			g_frame = frame();
-			if (g_settings.has_placement)
-			{
-				g_frame->window_bounds(g_settings.placement, true);
-				if (g_settings.maximized) g_frame->sys_command(platform::sys_command_type::MAXIMIZE);
-			}
+			g_frame = window();
 
 			g_machine.set_render_enabled(true);
 			g_machine.exec(3'000'000);
 			g_machine.set_audio_enabled(true);
 			g_running.store(true);
-			g_worker_stop.store(false);
 			g_shutting_down.store(false);
 			if (!g_start_path.is_empty())
 			{
 				const auto path = g_start_path;
 				g_start_path.clear();
-				load_file(path);
+				report(load_file(path));
 			}
 			return true;
 		}
 
-		// The worker paces the emulator by the audio stream, or by the wall clock without one, which no fixed
-		// step can follow; so the loop stays the app's, and waits for the frames the worker hands over.
+		// The emulator runs on a thread of its own, so it plays on while a menu, a dialog or a window being dragged
+		// holds the UI thread; the loop here only waits for events and for the frames the thread hands over.
 		bool owns_loop() const override { return true; }
 
 		int main_loop() override;
@@ -1446,7 +1575,7 @@ namespace
 		{
 			// An open menu takes the keyboard, and with it the releases: the C64 lets go of its keys then, as it
 			// does when the window loses the keyboard.
-			if (ui::menu_active.load() > 0 && (!g_held_keys.empty() || g_joystick.load() != 0 || g_restore_sent.load()))
+			if (ui::is_menu_active() && (!g_held_keys.empty() || g_joystick.load() != 0 || g_restore_sent.load()))
 				release_all_keys();
 		}
 
@@ -1484,10 +1613,8 @@ namespace
 			g_screen.reset();
 			g_panel.reset();
 			g_splitter.reset();
-			g_screen_picture.reset();
 			g_panel_picture.reset();
 			g_frame.reset();
-			g_settings_store.reset();
 		}
 
 		void on_window_destroy() override
@@ -1511,12 +1638,12 @@ namespace
 
 		// Below the menu bar the pointer acts on the splitter alone, so the app answers it here rather than through the
 		// element tree's hit testing.
-		void on_mouse_move(const core::pointi loc, const bool is_tracking) override
+		void on_pointer_move(const platform::pointer_event& e) override
 		{
-			if (g_dragging && !is_tracking) g_dragging = false;
+			if (g_dragging && !e.captured) g_dragging = false;
 			if (g_dragging)
 			{
-				g_panel_w = content_bounds().right - loc.x - splitter_width();
+				g_panel_w = content_bounds().right - e.loc.x - splitter_width();
 				g_panel_w = panel_width(g_client.cx);
 				if (g_frame)
 				{
@@ -1525,27 +1652,29 @@ namespace
 				}
 			}
 			if (g_frame)
-				g_frame->set_cursor(is_splitter(loc) || g_dragging ? platform::cursor::left_right
-				                                                   : platform::cursor::normal);
+				g_frame->set_cursor(is_splitter(e.loc) || g_dragging ? platform::cursor::left_right
+				                                                     : platform::cursor::normal);
 		}
 
-		void on_mouse_left_button_down(const core::pointi loc, const platform::key_state) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
-			if (is_splitter(loc))
+			if (e.button != platform::pointer_button::left) return;
+			if (is_splitter(e.loc))
 			{
 				g_dragging = true;
 				if (g_frame) g_frame->set_cursor(platform::cursor::left_right);
 			}
 		}
 
-		void on_mouse_left_button_up(const core::pointi loc, const platform::key_state) override
+		void on_pointer_up(const platform::pointer_event& e) override
 		{
+			if (e.button != platform::pointer_button::left) return;
 			g_dragging = false;
 			if (g_frame)
-				g_frame->set_cursor(is_splitter(loc) ? platform::cursor::left_right : platform::cursor::normal);
+				g_frame->set_cursor(is_splitter(e.loc) ? platform::cursor::left_right : platform::cursor::normal);
 		}
 
-		void on_mouse_leave(const core::pointi) override
+		void on_pointer_leave(const platform::pointer_event& /*e*/) override
 		{
 			g_dragging = false;
 			if (g_frame) g_frame->set_cursor(platform::cursor::normal);
@@ -1562,7 +1691,7 @@ namespace
 		{
 			if (!data.has_drop_files()) return platform::drop_effect::none;
 			const auto paths = data.drop_paths();
-			if (!paths.empty()) load_file(paths.front());
+			if (!paths.empty()) report(load_file(paths.front()));
 			return platform::drop_effect::copy;
 		}
 
@@ -1581,6 +1710,7 @@ namespace
 
 		int queued_blocks() const override { return _queued; }
 		bool can_write() const override { return _queued < _capacity; }
+		void wait_for_buffer(const core::thread_event&, std::chrono::milliseconds) override {}
 
 		bool write(const std::span<const int16_t> samples) override
 		{
@@ -1615,9 +1745,7 @@ namespace
 	bool check_screen_key(const int row, const int col, const bool pressed)
 	{
 		std::lock_guard lock(g_machine_mutex);
-		const uint8_t bit = static_cast<uint8_t>(1u << col);
-		return pressed ? (g_machine._state->key_matrix[row] & bit) == 0
-		               : (g_machine._state->key_matrix[row] & bit) != 0;
+		return g_machine.key_held(row, col) == pressed;
 	}
 
 	bool wait_for_frame(const int64_t target)
@@ -1626,7 +1754,7 @@ namespace
 		while (g_running.load() && g_emu_frames.load() < target && std::chrono::steady_clock::now() < deadline)
 		{
 			if (!platform::pump_events()) return false;
-			platform::pump_ui_tasks(0);
+			platform::pump_ui_tasks();
 			sleep_ms(1);
 		}
 		return g_emu_frames.load() >= target;
@@ -1657,7 +1785,7 @@ namespace
 		for (int i = 0; i < 4 && g_running.load(); ++i)
 		{
 			if (!platform::pump_events()) break;
-			platform::pump_ui_tasks(0);
+			platform::pump_ui_tasks();
 			if (g_frame) g_frame->redraw_now();
 			sleep_ms(1);
 		}
@@ -1675,10 +1803,10 @@ namespace
 		          picture.height() == kFramebufferH * multiple,
 		      "picture is scaled by a whole multiple");
 		check(g_screen->bounds.intersection(picture) == picture, "picture is letterboxed inside its element");
-		check(g_screen_picture->dimensions() == core::sizei{kFramebufferW, kFramebufferH} && g_panel_picture &&
-		          g_panel_picture->dimensions() == g_panel->bounds.extent(),
+		check(g_screen->picture() && g_screen->picture()->dimensions() == core::sizei{kFramebufferW, kFramebufferH} &&
+		          g_panel_picture && g_panel_picture->dimensions() == g_panel->bounds.extent(),
 		      "pictures cover the framebuffer and the debug panel");
-		const auto drawn = [](const core::surface_ptr& surface)
+		const auto drawn = [](const core::const_surface_ptr& surface)
 		{
 			if (!surface || surface->empty()) return false;
 			const auto extent = surface->dimensions();
@@ -1689,7 +1817,57 @@ namespace
 			}
 			return false;
 		};
-		check(drawn(g_screen_picture) && drawn(g_panel_picture), "framebuffer and debug panel reach their pictures");
+		check(drawn(g_screen->picture()) && drawn(g_panel_picture), "framebuffer and debug panel reach their pictures");
+
+		// A panel too narrow for its lines at the screen's scale shows them smaller rather than cut off.
+		{
+			core::surface narrow;
+			narrow.alloc({(kPanelColumns * 8 + 2) * 2 - 1, 1000}, core::pixel_format::bgrx8);
+			core::surface roomy;
+			roomy.alloc({(kPanelColumns * 8 + 2) * text_scale(), 2000}, core::pixel_format::bgrx8);
+			check(draw_debug_panel(narrow, g_frames[g_frame_read].debug) == 1 &&
+			          draw_debug_panel(roomy, g_frames[g_frame_read].debug) == text_scale(),
+			      "the debug panel's text shrinks to fit its panel, and only then");
+		}
+
+		// The menus: files first, the machine's own commands apart from them, each option checkable whether or not
+		// it is checked, and Exit the watching user's alone.
+		{
+			const auto commands = agent_commands();
+			const auto find = [&](const std::string_view name)
+			{
+				return std::find_if(commands.begin(), commands.end(), [&](const auto& c) { return c.name == name; });
+			};
+			const auto exit = find("file_exit");
+			check(exit != commands.end() && exit->need == ui::agent_tier::refused && exit->user_may_run,
+			      "Exit is refused to an agent and left to the user");
+			check(find("machine_reset") != commands.end() && find("machine_pause") != commands.end(),
+			      "Reset and Pause are the Machine menu's");
+			const auto checkable = [&](const std::string_view name)
+			{
+				const auto c = find(name);
+				return c != commands.end() && c->command && c->command->checkable;
+			};
+			check(checkable("machine_pause") && checkable("input_joystick_1") && checkable("view_debug_panel"),
+			      "options are checkable while unchecked");
+		}
+
+		// A .p00 is the program it wraps, started as a .prg is: loaded, then run - with SYS for this one, which loads
+		// above BASIC and leaves 42 at $02.
+		{
+			const auto p00 = platform::temp_file(".p00");
+			std::vector<uint8_t> bytes(26, 0);
+			std::memcpy(bytes.data(), "C64File", 7);
+			bytes.insert(bytes.end(), {0x00, 0xC0, 0xA9, 0x2A, 0x85, 0x02, 0x60});
+			if (const auto file = platform::open_file(p00, platform::file_open_mode::create))
+				file->write(bytes.data(), bytes.size());
+			const auto why = load_file(p00);
+			platform::delete_file(p00);
+			wait_for_frame(g_emu_frames.load() + 25);
+			std::lock_guard lock(g_machine_mutex);
+			check(why.empty() && g_media_kind == lib64::media_kind::program && g_machine.peek(0x02) == 42,
+			      "a .p00 starts as the program it holds");
+		}
 
 		const uint64_t paints = render::ui_perf.paints.load();
 		const uint64_t redraws = render::ui_perf.redraws.load();
@@ -1699,15 +1877,17 @@ namespace
 
 		// The pictures' textures are let go of, as a lost device's are, and made again in the recording context.
 		system_event(platform::os_event_type::graphics_device_lost);
-		ui::test::recording_draw_context draw{core::recti(0, 0, content_bounds().right, content_bounds().bottom)};
-		on_window_paint(draw);
-		const auto screen = std::find_if(draw.textures.begin(), draw.textures.end(), [](const auto& texture)
-		{ return texture.texture && texture.texture->surface == g_screen_picture; });
-		check(screen != draw.textures.end() && screen->bounds == g_screen->picture_bounds(),
-		      "repaint draws the screen through render::draw_context");
-		check(screen != draw.textures.end() && screen->texture->format() == core::texture_format::RGB &&
-		          g_screen_picture->format() == core::texture_format::RGB,
-		      "screen texture uses opaque RGB pixels");
+		{
+			ui::test::recording_draw_context draw{core::recti(0, 0, content_bounds().right, content_bounds().bottom)};
+			on_window_paint(draw);
+			const auto screen = std::find_if(draw.textures.begin(), draw.textures.end(), [](const auto& texture)
+			{ return texture.texture && texture.texture->surface == g_screen->picture(); });
+			check(screen != draw.textures.end() && screen->bounds == g_screen->picture_bounds(),
+			      "repaint draws the screen through render::draw_context");
+			check(screen != draw.textures.end() && screen->texture->format() == core::pixel_format::bgrx8 &&
+			          g_screen->picture()->format() == core::pixel_format::bgrx8,
+			      "screen texture uses opaque RGB pixels");
+		}
 		// The window's own renderer makes the textures again.
 		system_event(platform::os_event_type::graphics_device_lost);
 
@@ -1732,7 +1912,7 @@ namespace
 
 		key_down(U'A', {});
 		{
-			core::scope_locked_inc open(ui::menu_active);
+			const ui::menu_scope open;
 			idle();
 		}
 		wait_for_next_frame();
@@ -1744,7 +1924,7 @@ namespace
 		{
 			std::lock_guard lock(g_machine_mutex);
 			g_machine.flush_keys();
-			check(g_machine._state->nmi_pending, "Page Up pulses RESTORE through the app");
+			check(g_machine.capture_debug().nmi_pending, "Page Up pulses RESTORE through the app");
 		}
 		key_up(platform::keys::PRIOR, {});
 		check(!g_restore_sent.load(), "Page Up's release readies RESTORE again");
@@ -1763,36 +1943,41 @@ namespace
 		wait_for_next_frame();
 		{
 			std::lock_guard lock(g_machine_mutex);
-			check((g_machine._state->joystick1 & kJoyUp) == 0, "joystick mode preserves a short directional tap");
+			check((g_machine.joystick(1) & lib64::joystick_up) != 0, "joystick mode preserves a short directional tap");
 		}
 		key_up(platform::keys::UP, {});
 		wait_for_next_frame();
 		{
 			std::lock_guard lock(g_machine_mutex);
-			check((g_machine._state->joystick1 & kJoyUp) != 0, "joystick release reaches the emulated port");
+			check((g_machine.joystick(1) & lib64::joystick_up) == 0, "joystick release reaches the emulated port");
 		}
 		set_arrow_mode(arrow_mode::cursor);
 
 		auto fake = std::make_shared<fake_audio_stream>(1);
 		audio_pacer adapter;
 		adapter.set_stream(fake);
-		machine audio_machine;
+		// The emulation thread's pacer, as it is while the stream plays.
+		ui::step_pacer pacer(kFramesPerSecond);
+		pacer.pace_by(fake);
+		lib64::machine audio_machine;
 		audio_machine.set_audio_enabled(true);
 		audio_machine.exec(kCyclesPerFrame);
-		check(adapter.can_step(), "audio adapter reports room in the stream");
+		check(pacer.due(0.0) == 1, "a frame is due while the stream has room");
 		check(adapter.submit(audio_machine) == audio_pacer::submit_result::submitted && fake->last_block_size() > 0,
 		      "audio adapter writes one generated PCM block");
-		const int64_t audio_cycle = audio_machine._state->sid.audio_cycle;
-		check(!adapter.can_step() && adapter.submit(audio_machine) == audio_pacer::submit_result::not_ready &&
-		          audio_machine._state->sid.audio_cycle == audio_cycle,
-		      "full audio ring does not advance the SID clock");
-		fake->drain_one();
-		check(adapter.can_step(), "audio adapter resumes after a block drains");
+		// A frame's sound is generated once: what generate_audio gives after a submit says whether the
+		// submit took it.
+		std::vector<int16_t> left(4096);
 		audio_machine.exec(kCyclesPerFrame);
-		const int64_t rejected_cycle = audio_machine._state->sid.audio_cycle;
+		check(pacer.due(1.0) == 0 && adapter.submit(audio_machine) == audio_pacer::submit_result::not_ready &&
+		          audio_machine.generate_audio(left) > 0,
+		      "full audio ring holds the next frame and does not advance the SID clock");
+		fake->drain_one();
+		check(pacer.due(0.0) == 1, "a frame is due again once a block drains");
+		audio_machine.exec(kCyclesPerFrame);
 		fake->reject_next_write();
 		check(adapter.submit(audio_machine) == audio_pacer::submit_result::rejected &&
-		          audio_machine._state->sid.audio_cycle > rejected_cycle,
+		          audio_machine.generate_audio(left) == 0,
 		      "audio adapter reports a write refused after can_write");
 
 		if (g_splitter->is_visible())
@@ -1803,17 +1988,28 @@ namespace
 				return core::pointi{g_splitter->bounds.left + 1, g_splitter->bounds.top + 4};
 			};
 			const int old_panel = g_panel_w;
-			on_mouse_left_button_down(press(), {});
+			on_pointer_down({.loc = press(), .keys = {}});
 			auto move = core::pointi{std::max(0, g_splitter->bounds.left - 16), g_splitter->bounds.top + 4};
-			on_mouse_move(move, true);
-			on_mouse_left_button_up(move, {});
+			on_pointer_move({.loc = move, .keys = {}, .captured = true});
+			on_pointer_up({.loc = move, .keys = {}});
 			check(g_panel_w != old_panel, "debug splitter resizes through ui mouse input");
 
+			// Every button reaches the window's pointer handlers; the left one alone drags the splitter.
+			on_pointer_down({.loc = press(), .button = platform::pointer_button::right, .keys = {}});
+			check(!g_dragging, "a right press on the splitter does not drag it");
+
 			const int captured_panel = g_panel_w;
-			on_mouse_left_button_down(press(), {});
+			on_pointer_down({.loc = press(), .keys = {}});
 			move.x = std::max(0, g_splitter->bounds.left - 32);
-			on_mouse_move(move, false);
+			on_pointer_move({.loc = move, .keys = {}});
 			check(g_panel_w == captured_panel, "capture loss clears splitter dragging");
+
+			// Narrower than its default, the panel's lines shrink to fit it.
+			on_pointer_down({.loc = press(), .keys = {}});
+			move = core::pointi{g_splitter->bounds.left + default_panel_width() / 2, g_splitter->bounds.top + 4};
+			on_pointer_move({.loc = move, .keys = {}, .captured = true});
+			on_pointer_up({.loc = move, .keys = {}});
+			check(g_panel_w < default_panel_width(), "the splitter narrows the debug panel below its default");
 		}
 
 		close_app();
@@ -1837,7 +2033,7 @@ namespace
 		if (g_headless) return run_headless();
 
 		// Frames arrive from the worker as UI tasks and keys as events, so the loop sleeps until one comes.
-		while (g_running.load() && platform::pump_events()) platform::pump_ui_tasks(50);
+		while (g_running.load() && platform::pump_events()) platform::pump_ui_tasks(std::chrono::milliseconds(50));
 		g_running.store(false);
 		stop_emulation_worker();
 		stop_audio();

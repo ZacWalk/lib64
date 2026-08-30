@@ -1,98 +1,141 @@
 # lib64 Repository Guidance
 
-lib64 is a C++20 Commodore 64 emulator: a platform-independent static library
-(`src/`), a Windows host app (`app/`) and a command-line test suite (`test/`).
-[README.md](README.md) covers building, running and embedding it, and
-[docs/design.md](docs/design.md) how it works and what it does not emulate.
-Read the design before changing anything in `src/`.
+A C++20 Commodore 64 emulator: a platform-independent static library (API
+`include/lib64/`, emulator `src/`), a host library over libdesktop shared by
+desktop hosts (`host/`), a Windows and Linux app (`app/`) and command-line test
+suites (`test/`). Docs: [README.md](README.md) (overview, embedding),
+[docs/building.md](docs/building.md), [docs/app.md](docs/app.md) and
+[docs/design.md](docs/design.md) (how it works, what it does not emulate). Read
+the design before changing `src/`.
 
 ## Project Boundaries
 
+- `include/lib64/` (`namespace lib64`) is the whole public API - machine, media,
+  keyboard, disk and tape reading, SID tunes, listing - and exposes no chip.
+  CMake exports `include/` alone; `src/` is private, so no host, the app
+  included, can include a chip header or reach `machine_state` (behind
+  `lib64::machine`'s opaque `impl`). Hosts get chip state only as deliberate
+  read-only views (`sid_snapshot`, `debug_snapshot`). Only the test suite drives
+  chips directly, via `detail::machine_access` in `src/machine_state.h`.
+- Keep the API's [one shape](docs/design.md#the-public-boundary): bytes in as
+  `std::span<const std::uint8_t>`, copied where kept; every fallible call
+  answers `lib64::result<T>` with an `error` saying why; nothing throws but
+  allocation; headers state formats, units, thread and lifetime contracts,
+  numbers as constants. `CMakeLists.txt`'s project version is the library's;
+  `lib64/version.h` is generated from it.
+- lib64 owns the C64's media formats (identification, directories, listing) and
+  keyboard (keys, matrix positions, the key a character needs: `keyboard.h`).
+  Other libraries and hosts ask lib64 rather than parse them again.
 - `src/` keeps the [rules in the design](docs/design.md#rules-that-keep-this-working)
   and must link into Diffractor and other hosts unchanged.
-- `app/` owns media files, the host-key to C64-matrix mapping, presentation,
-  menus, settings and the audio clock, all through libdesktop. It includes no
-  Windows SDK header and has no Win32 GUI of its own.
-- When the app needs a new capability, expose a platform-neutral operation from
-  `machine.h` rather than reaching into `machine_state`.
+- `host/` is `lib64::host`, shared by Diffractor, ImageWalker and other desktop
+  hosts: the machine live on its own thread (`session`), host keys as C64 keys,
+  SID tunes rendered for a player. It uses the public API and libdesktop's
+  platform layer only - never `src/` or libdesktop's UI. CMake builds it only
+  where libdesktop's targets exist; the core library never depends on it. A
+  host's presentation (drawing, menus, its own keys) stays in the host.
+- `app/` owns media files, the host-to-C64 key map (Escape for RUN/STOP, say),
+  presentation, menus, settings and the audio clock, all through libdesktop. No
+  Windows SDK or SDL header and no GUI of its own: one source serves Windows and
+  Linux.
+- A new app capability is a platform-neutral operation in the public headers,
+  never a reach into `src/`.
 
 ## Coding Guidelines
 
-- C++20 with the existing naming (`snake_case` types and functions).
-- `.clang-format` is the layout: tabs, Allman braces, 120 columns. Visual
-  Studio installs clang-format in `VC\Tools\Llvm\x64\bin`; `.\dd.ps1 fmt` finds
-  it only on PATH and formats `include`, `src` and `tests`, which here is `src`
-  alone, so run `clang-format -i` on `app/app.cpp` and `test/emulator-tests.cpp`
-  too. `.clang-format-ignore` keeps it off the ROM images, and a table laid out
-  by hand is fenced with `// clang-format off` and `// clang-format on`.
-- Every target builds without warnings at MSVC's `/W4` and GCC's
-  `-Wall -Wextra`, and `.clang-tidy` names the bug-finding and performance
-  checks the code is kept clean against. A deliberate exception is a
+- C++20, existing naming (`snake_case` types and functions).
+- Layout is `.clang-format` (tabs, Allman braces, 120 columns). `.\dd.ps1 fmt`
+  needs clang-format on the PATH (Visual Studio ships one in
+  `VC\Tools\Llvm\x64\bin`) and formats only `include`, `src` and `tests` at the
+  top level - here `include` and `src` - so format `app/`, `host/` and `test/`
+  yourself: `clang-format -i (Get-ChildItem app, host, test -Recurse -Include *.cpp, *.h).FullName`
+  in PowerShell. `.clang-format-ignore` skips the ROM images; fence hand-laid
+  tables with `// clang-format off` / `// clang-format on`.
+- No warnings at MSVC's `/W4` or GCC's `-Wall -Wextra`; clean against
+  `.clang-tidy`'s bug-finding and performance checks. A deliberate exception is
   `// NOLINTNEXTLINE(check): reason` above its line.
-- Keep it compact. This is meant to be a small, fast emulator — add an
-  abstraction only when it improves the library API or removes real duplication.
-- `src/rom-*.cpp` are ROM images as byte arrays. Never hand-edit them.
-- Never edit build output under `bin/` or `build/`.
-- Never edit the vendored [dd](https://github.com/ZacWalk/dd) driver, `dd.ps1`
-  and `.dd/`; [docs/dd-upstream.json](docs/dd-upstream.json) records their
-  hashes. Project settings belong in `dd.psd1`. dd documents its
+- Keep it compact - a small, fast emulator. Add an abstraction only if it
+  improves the library API or removes real duplication.
+- Never hand-edit `src/rom-*.cpp` (ROM images as byte arrays) or build output in
+  `bin/` or `build/`.
+- Never edit the vendored [dd](https://github.com/ZacWalk/dd) (`dd.ps1`,
+  `.dd/`; hashes in [docs/dd-upstream.json](docs/dd-upstream.json)); project
+  settings go in `dd.psd1`. dd documents its
   [commands](https://github.com/ZacWalk/dd/blob/main/docs/cli.md#commands) and
-  its [CLI and MCP modes](https://github.com/ZacWalk/dd/blob/main/docs/mcp.md#two-modes).
-- The C runtime is the consumer's choice: `CMakeLists.txt` never sets
-  `CMAKE_MSVC_RUNTIME_LIBRARY`, so a standalone build gets CMake's default DLL
-  runtime and a host such as Diffractor builds the library with its own.
+  [CLI and MCP modes](https://github.com/ZacWalk/dd/blob/main/docs/mcp.md#two-modes).
+- Never set `CMAKE_MSVC_RUNTIME_LIBRARY`: the C runtime is the consumer's. A
+  standalone build gets CMake's default DLL runtime; a host such as Diffractor
+  builds the library with its own.
 
 ## Validation
 
-- `.\dd.ps1 test --label lib64` builds both configurations and runs the
-  suites. A green build proves nothing on its own: check for `FAIL` lines.
-- The library and the suite ship wherever Diffractor does, so a change to
-  `src/`, `test/`, the build or a public header must also build without
-  warnings and pass in both configurations on Linux (GCC, `-Wall -Wextra`) and
-  in Release on 32-bit Windows. [README.md](README.md#build-and-run) has the
-  commands. dd's `--json` result counts warnings under `diagnostics`; the x86
-  build prints them inline.
+- `.\dd.ps1 test --label lib64` builds both configurations and runs the suites.
+  A green build alone proves nothing: check for `FAIL` lines.
+- The library and suite ship wherever Diffractor does: a change to `src/`,
+  `test/`, the build or a public header must also build warning-free and pass
+  both configurations on Linux (GCC, `-Wall -Wextra`) and Release on 32-bit
+  Windows ([docs/building.md](docs/building.md) has the commands). dd's `--json`
+  result counts warnings under `diagnostics`; the x86 build prints them inline.
 - CI ([.github/workflows/build.yml](.github/workflows/build.yml)) builds and
-  tests Debug and Release on Windows x64 and on Linux, and Release on Windows
-  x86, on every push and pull request.
-- Verify `app/` changes with `.\dd.ps1 test --label headless`, which includes
-  the app's offscreen `-test` path and console check counts. Launching the app
-  is an explicit interactive check, never unattended verification.
+  tests Debug and Release on Windows x64 and Linux x64 and ARM64, and Release on
+  Windows x86, on every push and pull request.
+- Verify `app/` changes with `.\dd.ps1 test --label headless` (adding the app's
+  offscreen `-test` run with console check counts, and its agent-session smoke
+  test), and on Linux with `ctest --preset linux-debug` or `pwsh ./dd.ps1 test`,
+  which run the same on SDL's offscreen video driver. Launching the app is an
+  explicit interactive check, never unattended verification.
 
 ## What The Tests Pin
 
-`test/emulator-tests.cpp` is the contract. Before "fixing" an emulation detail,
-check whether a test already encodes the current behaviour:
+`test/emulator-tests.cpp` and `test/listing-tests.cpp` are the contract;
+`test/host-tests.cpp` is the host library's (a session's thread, pictures and
+stop; the host keys it maps, Escape left to the host; a tune rendered, kept and
+ended where a scan says). Before "fixing" emulation, check whether a test
+encodes the current behaviour:
 
-- CPU: results and flags across loads, binary and decimal arithmetic, logic,
-  shifts, addressing modes, the stack and branches; cycle counts with the
-  page-crossing penalty; the undocumented opcodes' results and flags, and their
-  advancing the PC by their table length.
-- Memory: the I/O registers and colour RAM apart from the RAM beneath them.
-- VIC-II: exact frame-buffer pixels for standard and multicolor text, bitmap
-  mode and sprites; collisions and their interrupts; DEN blanking; the
-  38-column and 24-row borders, the side border over sprites, an invalid mode's
-  black and the character ROM in the VIC's view; the cycles bad lines and
-  sprites take; register read-back and the raster interrupt.
-- CIA: timer counting, reload, one-shot, force-load, cascade and interrupt
+- **CPU**: results and flags for loads, binary and decimal arithmetic, logic,
+  shifts, addressing modes, stack and branches; cycle counts with the
+  page-crossing penalty; undocumented opcodes' results and flags, and their PC
+  advance by table length.
+- **Memory**: I/O registers and colour RAM apart from the RAM beneath.
+- **VIC-II**: exact pixels for standard and multicolor text, bitmap mode and
+  sprites; collisions and their interrupts; DEN blanking; 38-column and 24-row
+  borders, the side border over sprites, an invalid mode's black, the character
+  ROM in the VIC's view; the cycles bad lines and sprites take; sprite DMA
+  starting only on the line a sprite's Y names; each sprite's pointer fetch in
+  its own cycles (0-2 as a line ends, 3-7 as the next begins); the rows bad
+  lines fetch across a mid-frame YSCROLL change, and idle state's byte at
+  `$3FFF`; a register write showing on its line or the next by where in the
+  line it lands; register read-back; the raster interrupt, also raised by
+  writing the compare with the current line; `exec_frame` running to raster
+  line 0, its picture one whole frame wherever the last run stopped.
+- **CIA**: timer counting, reload, one-shot, force-load, cascade, interrupt
   latching; the time-of-day clock's latch, stop and alarm.
-- SID: aliasing, the filter's resonance and both chips' cutoff ranges, output
-  level, and an NTSC tune's tempo and pitch.
-- Cartridge: a 4K Ultimax ROM's reset vector, and bank switching for EasyFlash,
+- **SID**: aliasing, filter resonance, both chips' cutoff ranges, output level,
+  an NTSC tune's tempo and pitch.
+- **Cartridge**: a 4K Ultimax ROM's reset vector; bank switching for EasyFlash,
   Simons' BASIC, Westermann, Zaxxon and RGCD.
-- Disk: the KERNAL LOAD contract (carry, `X`/`Y` end address, RAM contents),
-  relocating loads, `LOAD"$",8`, the `FILE NOT FOUND` path, PETSCII names,
-  `.t64` archives, and starting a disk's file or a `.prg` as a user would.
-- Full machine: KERNAL cold boot to `READY.`, `PRINT 6*7` typed through the
-  keyboard matrix, key taps shorter than a frame typed through `queue_key`,
-  RUN/STOP+RESTORE, SID audio, the `.sid` player and monitor hooks,
-  `example.prg`, `1942.d64` and the `.crt` fixtures.
+- **Disk**: the KERNAL LOAD contract (carry, `X`/`Y` end address, RAM
+  contents), relocating loads, `LOAD"$",8`, `FILE NOT FOUND`, PETSCII names,
+  `.t64` archives, starting a disk's file or a `.prg` as a user would.
+- **Media**: `identify` telling disk, tape, cartridge, program and tune apart;
+  the readers' and loaders' errors.
+- **Listing**: each row's text and screen codes for D64, D71 and D81
+  directories (where it starts; chains that loop, stray or leave the disk; the
+  512-row cap), T64 tapes, CRT cartridges, P00s and PRGs; each image's title;
+  which rows run; the pixels drawn from the character ROM.
+- **Full machine**: KERNAL cold boot to `READY.`; `PRINT 6*7` typed through the
+  keyboard matrix; taps shorter than a frame through `queue_key`;
+  RUN/STOP+RESTORE; the keys `keyboard.h` names (every character
+  `key_for_character` knows typed at its `key_positions`, and shifted, function,
+  cursor and modifier keys read by a running program); SID audio; the `.sid`
+  player and monitor hooks; `example.prg`, `1942.d64` and the `.crt` fixtures.
 
-Three conventions are pinned as the code has them: the `$D011` YSCROLL
-baseline, the sprite Y offset and the Timer B cascade period, each described in
-[docs/design.md](docs/design.md). Changing one means changing its test in the
-same commit, deliberately.
+Three conventions are pinned as the code has them - the `$D011` YSCROLL
+baseline, the sprite Y offset, the Timer B cascade period (see
+[docs/design.md](docs/design.md)). Change one only deliberately, with its test,
+in the same commit.
 
-No test covers CIA2's interrupts or the other cartridge types' bank switching.
-Klaus Dormann's 6502 functional test is not part of the suite; run it by hand
-with `--run-bin`.
+Untested: CIA2's interrupts and the other cartridge types' bank switching.
+Klaus Dormann's 6502 functional test is not in the suite; run it by hand with
+`--run-bin`.

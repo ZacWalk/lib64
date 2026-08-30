@@ -1,13 +1,17 @@
 // lib64 by Zac Walker
 //
-// C64 disk image (.d64/.d71/.d81) and tape archive (.t64) parsing: directory
-// listing and PRG extraction from caller-provided image bytes.
+// C64 media as files (lib64/media.h): telling them apart, and reading a disk
+// image's (.d64/.d71/.d81) or a tape archive's (.t64) directory and files from
+// caller-provided bytes.
 
-#include "disk.h"
+#include "lib64/media.h"
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <utility>
+
+using namespace lib64;
 
 namespace
 {
@@ -24,7 +28,8 @@ namespace
 
 	struct disk_geometry
 	{
-		disk_image_format format = disk_image_format::unknown;
+		bool known = false;
+		disk_format format = disk_format::d64;
 		int tracks = 0;
 		size_t data_size = 0;
 		// Sectors preceding each 1-based track, so offsets are a table lookup.
@@ -34,14 +39,15 @@ namespace
 	int sectors_on_track(const disk_geometry& geometry, int track)
 	{
 		if (track < 1 || track > geometry.tracks) return 0;
-		if (geometry.format == disk_image_format::d81) return 40;
-		if (geometry.format == disk_image_format::d71 && track > 35) track -= 35;
+		if (geometry.format == disk_format::d81) return 40;
+		if (geometry.format == disk_format::d71 && track > 35) track -= 35;
 		if (track <= 17) return 21;
 		if (track <= 24) return 19;
 		if (track <= 30) return 18;
 		return 17;
 	}
 
+	// The format from the size alone, so only an exactly sized image is read.
 	disk_geometry detect_geometry(const size_t size)
 	{
 		constexpr std::array<std::pair<size_t, int>, 6> d64_sizes = {{
@@ -57,17 +63,17 @@ namespace
 		for (const auto& [image_size, tracks] : d64_sizes)
 			if (size == image_size)
 			{
-				geometry = {disk_image_format::d64, tracks,
+				geometry = {true, disk_format::d64, tracks,
 				            static_cast<size_t>(tracks == 35   ? 174848
 				                                : tracks == 40 ? 196608
 				                                               : 205312)};
 				break;
 			}
 
-		if (geometry.format == disk_image_format::unknown)
+		if (!geometry.known)
 		{
-			if (size == 349696 || size == 351062) geometry = {disk_image_format::d71, 70, 349696};
-			else if (size == 819200 || size == 822400) geometry = {disk_image_format::d81, 80, 819200};
+			if (size == 349696 || size == 351062) geometry = {true, disk_format::d71, 70, 349696};
+			else if (size == 819200 || size == 822400) geometry = {true, disk_format::d81, 80, 819200};
 			else return geometry;
 		}
 
@@ -89,15 +95,50 @@ namespace
 		return result + 256 <= geometry.data_size;
 	}
 
-	const char* file_type_name(const uint8_t type)
+	// Where the header the C64 lists above the directory sits - the disk's name,
+	// its ID and its BAM - and where the directory itself starts. A drive goes to
+	// that first sector whatever the header's link says.
+	struct directory_start
 	{
-		constexpr std::array names = {"DEL", "SEQ", "PRG", "USR", "REL", "CBM", "DIR", "???"};
-		return names[type & 0x07];
+		int header_track;
+		int first_track;
+		int first_sector;
+	};
+
+	directory_start directory_of(const disk_geometry& geometry)
+	{
+		if (geometry.format == disk_format::d81) return {40, 40, 3};
+		return {18, 18, 1};
+	}
+
+	// Calls visit with each 32-byte directory slot, the two link bytes leading
+	// the first slot of a sector included, in the order a drive reads them. A
+	// chain that loops or leaves the disk ends there, keeping what came before.
+	template <class Visit> void walk_directory(const disk_geometry& geometry, const uint8_t* data, Visit&& visit)
+	{
+		const auto start = directory_of(geometry);
+		int track = start.first_track;
+		int sector = start.first_sector;
+		std::vector<bool> visited(static_cast<size_t>(geometry.tracks + 1) * visit_stride);
+
+		while (track != 0)
+		{
+			const auto index = visit_index(track, sector);
+			if (index >= visited.size() || visited[index]) break;
+			visited[index] = true;
+
+			size_t offset = 0;
+			if (!sector_offset(geometry, track, sector, offset)) break;
+			for (auto slot = 0; slot < 8; ++slot) visit(data + offset + slot * 32);
+
+			track = data[offset];
+			sector = data[offset + 1];
+		}
 	}
 
 	// A name's bytes up to the padding CBM DOS writes after it: $A0, and for a
 	// tape archive's names spaces too.
-	std::vector<uint8_t> raw_name(const uint8_t* data, const size_t length, const bool spaces_pad = false)
+	std::vector<uint8_t> unpadded_name(const uint8_t* data, const size_t length, const bool spaces_pad = false)
 	{
 		size_t end = 0;
 		while (end < length && data[end] != 0xA0 && data[end] != 0) ++end;
@@ -106,20 +147,34 @@ namespace
 		return {data, data + end};
 	}
 
-	// A typed name's bytes as the drive compares them: ASCII lower case, which a
-	// host passing ASCII means as the C64's unshifted letters, folded to upper.
-	std::vector<uint8_t> pattern_bytes(const std::string_view text)
+	// PETSCII as printable ASCII for display, stopping at a NUL or the $A0
+	// shifted-space padding CBM DOS writes, and trimming trailing spaces.
+	std::string petscii_to_ascii(const uint8_t* data, const size_t length)
 	{
-		std::vector<uint8_t> result(text.begin(), text.end());
-		for (auto& c : result)
-			if (c >= 'a' && c <= 'z') c = static_cast<uint8_t>(c - 'a' + 'A');
+		std::string result;
+		result.reserve(length);
+		for (size_t index = 0; index < length; ++index)
+		{
+			auto value = data[index];
+			if (value == 0 || value == 0xa0) break;
+			if (value >= 0xc1 && value <= 0xda) value &= 0x7f;
+			result.push_back(value >= 0x20 && value <= 0x7e ? static_cast<char>(value) : '?');
+		}
+		while (!result.empty() && result.back() == ' ') result.pop_back();
+		return result;
+	}
+
+	template <size_t N> std::array<uint8_t, N> field(const uint8_t* data)
+	{
+		std::array<uint8_t, N> result{};
+		std::copy_n(data, N, result.begin());
 		return result;
 	}
 
 	// CBM DOS pattern matching over PETSCII bytes: '?' matches any single
 	// character and '*' the rest of the name, so "A*" and "A?C*" behave as a real
 	// drive would.
-	bool name_matches(const std::vector<uint8_t>& pattern, const std::vector<uint8_t>& name)
+	bool name_matches(const std::span<const uint8_t> pattern, const std::vector<uint8_t>& name)
 	{
 		size_t p = 0, n = 0;
 		for (; p < pattern.size(); ++p, ++n)
@@ -131,36 +186,150 @@ namespace
 		return n == name.size();
 	}
 
+	// The file a name picks. As a pattern, "*" or nothing is the first program,
+	// else the first entry the pattern matches. As an entry's name, the first
+	// entry stored under exactly those bytes, '*' and '?' included.
+	template <class Entry, class Name, class Program>
+	const Entry* choose_file(const std::vector<Entry>& files, const std::span<const uint8_t> name,
+	                         const name_match match, Name name_of, Program is_program)
+	{
+		if (match == name_match::exact)
+		{
+			for (const auto& file : files)
+				if (std::ranges::equal(name_of(file), name)) return &file;
+			return nullptr;
+		}
+		if (name.empty() || (name.size() == 1 && name[0] == '*'))
+		{
+			for (const auto& file : files)
+				if (is_program(file)) return &file;
+			return files.empty() ? nullptr : &files.front();
+		}
+		for (const auto& file : files)
+			if (name_matches(name, name_of(file))) return &file;
+		return nullptr;
+	}
+
+	// A T64 begins with a 64-byte header - a 32-byte description starting "C64",
+	// the version, the directory's capacity and the entries used, and the tape's
+	// name - then 32-byte entries: the entry type, the 1541 file type, the start
+	// and end addresses, the data's offset and a 16-byte name at 16. Writers word
+	// the description differently - "C64 tape image file", "C64S tape image file",
+	// "C64S tape file" - but every one says "tape".
+	constexpr size_t tape_header_size = 64;
+	constexpr size_t tape_entry_size = 32;
+
+	bool is_tape(const std::span<const uint8_t> file)
+	{
+		if (file.size() <= 32 || std::memcmp(file.data(), "C64", 3) != 0) return false;
+		const std::string_view description(reinterpret_cast<const char*>(file.data()), 32);
+		return description.find("tape") != std::string_view::npos;
+	}
+
+	bool has_prefix(const std::span<const uint8_t> file, const std::string_view prefix)
+	{
+		return file.size() >= prefix.size() && std::memcmp(file.data(), prefix.data(), prefix.size()) == 0;
+	}
+}
+
+media_kind lib64::identify(const std::span<const uint8_t> file) noexcept
+{
+	if (file.empty()) return media_kind::unknown;
+	if (file.size() >= 8 && has_prefix(file, "C64File")) return media_kind::program;
+	if (is_tape(file)) return media_kind::tape;
+	if (file.size() >= 64 && has_prefix(file, "C64 CARTRIDGE   ")) return media_kind::cartridge;
+	if (detect_geometry(file.size()).known) return media_kind::disk;
+	if (has_prefix(file, "PSID") || has_prefix(file, "RSID")) return media_kind::sid;
+	// A PRG cannot be larger than a C64's memory and its load address.
+	if (file.size() <= 65538) return media_kind::program;
+	return media_kind::unknown;
+}
+
+const char* disk_entry::type_name() const noexcept
+{
+	constexpr std::array names = {"DEL", "SEQ", "PRG", "USR", "REL", "CBM", "DIR", "???"};
+	return names[type & 0x07];
+}
+
+std::vector<uint8_t> lib64::to_petscii(const std::string_view text)
+{
+	std::vector<uint8_t> result(text.begin(), text.end());
+	for (auto& c : result)
+		if (c >= 'a' && c <= 'z') c = static_cast<uint8_t>(c - 'a' + 'A');
+	return result;
+}
+
+result<disk_directory> lib64::read_disk_directory(const std::span<const uint8_t> image)
+{
+	if (image.empty()) return error::empty;
+	const auto geometry = detect_geometry(image.size());
+	if (!geometry.known) return error::unrecognised;
+
+	const auto* const data = image.data();
+	size_t header_offset = 0;
+	if (!sector_offset(geometry, directory_of(geometry).header_track, 0, header_offset)) return error::malformed;
+
+	const auto name_offset = geometry.format == disk_format::d81 ? 0x04 : 0x90;
+	const auto id_offset = geometry.format == disk_format::d81 ? 0x16 : 0xa2;
+
+	disk_directory result;
+	result.format = geometry.format;
+	result.padded_name = field<16>(data + header_offset + name_offset);
+	result.name = petscii_to_ascii(data + header_offset + name_offset, 16);
+	result.id = petscii_to_ascii(data + header_offset + id_offset, 2);
+
 	// Free sectors per track live in the BAM: one entry per track whose first
 	// byte is the count. The directory track itself is never counted.
-	uint16_t count_free_blocks(const disk_geometry& geometry, const uint8_t* data, const size_t header_offset)
+	uint16_t free_blocks = 0;
+	if (geometry.format == disk_format::d81)
 	{
-		uint16_t free_blocks = 0;
-		if (geometry.format == disk_image_format::d81)
+		// D81 keeps two BAM sectors (tracks 1-40 and 41-80) at 40/1 and 40/2.
+		for (auto half = 0; half < 2; ++half)
 		{
-			// D81 keeps two BAM sectors (tracks 1-40 and 41-80) at 40/1 and 40/2.
-			for (auto half = 0; half < 2; ++half)
-			{
-				size_t bam_offset = 0;
-				if (!sector_offset(geometry, 40, half + 1, bam_offset)) continue;
-				for (auto track = 1; track <= 40; ++track)
-					if (half * 40 + track != 40) free_blocks += data[bam_offset + 0x10 + (track - 1) * 6];
-			}
-			return free_blocks;
+			size_t bam_offset = 0;
+			if (!sector_offset(geometry, 40, half + 1, bam_offset)) continue;
+			for (auto track = 1; track <= 40; ++track)
+				if (half * 40 + track != 40) free_blocks += data[bam_offset + 0x10 + (track - 1) * 6];
 		}
-
+	}
+	else
+	{
 		for (auto track = 1; track <= 35; ++track)
 			if (track != 18) free_blocks += data[header_offset + 0x04 + (track - 1) * 4];
 
-		if (geometry.format == disk_image_format::d71)
+		if (geometry.format == disk_format::d71)
 			for (auto track = 36; track <= 70; ++track)
 				if (track != 53) free_blocks += data[header_offset + 0xDD + (track - 36)];
-
-		return free_blocks;
 	}
+	result.free_blocks = free_blocks;
 
-	// A directory entry with the location of its first data block.
-	struct disk_file_ref
+	walk_directory(geometry, data, [&](const uint8_t* slot)
+	{
+		const auto* const entry = slot + 2;
+		// A scratched entry's type byte is 0; a DEL file is $80, and a drive lists it.
+		if (entry[0] == 0) return;
+
+		disk_entry file;
+		file.name = unpadded_name(entry + 3, 16);
+		file.filename = petscii_to_ascii(file.name.data(), file.name.size());
+		file.padded_name = field<16>(entry + 3);
+		file.type = entry[0];
+		file.blocks = static_cast<uint16_t>(entry[28] | entry[29] << 8);
+		result.entries.push_back(std::move(file));
+	});
+
+	return result;
+}
+
+result<std::vector<uint8_t>> lib64::read_disk_file(const std::span<const uint8_t> image,
+                                                   const std::span<const uint8_t> name, const name_match match)
+{
+	if (image.empty()) return error::empty;
+	const auto geometry = detect_geometry(image.size());
+	if (!geometry.known) return error::unrecognised;
+
+	// Each file's name and the location of its first data block.
+	struct file_ref
 	{
 		uint8_t type = 0;
 		int track = 0;
@@ -168,309 +337,129 @@ namespace
 		std::vector<uint8_t> name;
 	};
 
-	// How a name picks a file: as LOAD takes it, a CBM DOS pattern, or as one
-	// entry's name exactly as it is stored.
-	enum class name_lookup
+	const auto* const data = image.data();
+	std::vector<file_ref> files;
+	walk_directory(geometry, data, [&](const uint8_t* slot)
 	{
-		pattern,
-		entry,
-	};
+		const auto* const entry = slot + 2;
+		if ((entry[0] & 0x07) == 0) return; // DEL / empty slot
+		if (entry[1] == 0) return;          // no first data block
+		files.push_back({entry[0], entry[1], entry[2], unpadded_name(entry + 3, 16)});
+	});
 
-	// The file a name picks. As a pattern, "*" or nothing is the first program,
-	// else the first entry the pattern matches. As an entry's name, the first
-	// entry stored under exactly those bytes, '*' and '?' included.
-	template <class Entry, class Name, class Type>
-	const Entry* choose_file(const std::vector<Entry>& files, const std::vector<uint8_t>& pattern,
-	                         const name_lookup lookup, Name name_of, Type is_program)
+	const auto* const chosen = choose_file(files, name, match, [](const file_ref& f) -> const std::vector<uint8_t>&
+	{ return f.name; }, [](const file_ref& f) { return (f.type & 0x07) == 2; });
+	if (!chosen) return error::not_found;
+
+	// Follow the file's sector chain.
+	std::vector<uint8_t> result;
+	int track = chosen->track;
+	int sector = chosen->sector;
+	std::vector<bool> seen(static_cast<size_t>(geometry.tracks + 1) * visit_stride);
+	while (track != 0)
 	{
-		if (lookup == name_lookup::entry)
+		const auto seen_index = visit_index(track, sector);
+		if (seen_index >= seen.size() || seen[seen_index]) break;
+		seen[seen_index] = true;
+
+		size_t offset = 0;
+		if (!sector_offset(geometry, track, sector, offset)) break;
+		const int next_track = data[offset];
+		const int next_sector = data[offset + 1];
+
+		if (next_track == 0)
 		{
-			for (const auto& file : files)
-				if (name_of(file) == pattern) return &file;
-			return nullptr;
+			// Last block: next_sector is the index of the last used byte. A value of
+			// 1 is a legitimate empty final block (the file ended on a block
+			// boundary); only 0 is corrupt, and either way keep what we already have.
+			for (int i = 2; i <= next_sector && offset + i < geometry.data_size; ++i)
+				result.push_back(data[offset + i]);
+			break;
 		}
-		if (pattern.empty() || (pattern.size() == 1 && pattern[0] == '*'))
-		{
-			for (const auto& file : files)
-				if (is_program(file)) return &file;
-			return files.empty() ? nullptr : &files.front();
-		}
-		for (const auto& file : files)
-			if (name_matches(pattern, name_of(file))) return &file;
-		return nullptr;
-	}
-}
 
-const char* disk_format_name(const disk_image_format format)
-{
-	switch (format)
-	{
-	case disk_image_format::d64: return "D64";
-	case disk_image_format::d71: return "D71";
-	case disk_image_format::d81: return "D81";
-	default: return "unknown";
+		for (int i = 2; i < 256 && offset + i < geometry.data_size; ++i) result.push_back(data[offset + i]);
+		track = next_track;
+		sector = next_sector;
 	}
-}
 
-std::string petscii_to_ascii(const uint8_t* data, const size_t length)
-{
-	std::string result;
-	result.reserve(length);
-	for (size_t index = 0; index < length; ++index)
-	{
-		auto value = data[index];
-		if (value == 0 || value == 0xa0) break;
-		if (value >= 0xc1 && value <= 0xda) value &= 0x7f;
-		result.push_back(value >= 0x20 && value <= 0x7e ? static_cast<char>(value) : '?');
-	}
-	while (!result.empty() && result.back() == ' ') result.pop_back();
+	if (result.empty()) return error::malformed;
 	return result;
 }
 
-bool read_disk_directory(const uint8_t* data, const size_t size, disk_directory& result)
+result<tape_directory> lib64::read_tape_directory(const std::span<const uint8_t> tape)
 {
-	result = {};
-	if (!data) return false;
-	const auto geometry = detect_geometry(size);
-	if (geometry.format == disk_image_format::unknown) return false;
+	if (tape.empty()) return error::empty;
+	if (!is_tape(tape)) return error::unrecognised;
+	if (tape.size() < tape_header_size) return error::truncated;
 
-	const auto header_track = geometry.format == disk_image_format::d81 ? 40 : 18;
-	size_t header_offset = 0;
-	if (!sector_offset(geometry, header_track, 0, header_offset)) return false;
+	const auto* const data = tape.data();
+	const auto size = tape.size();
 
-	const auto name_offset = geometry.format == disk_image_format::d81 ? 0x04 : 0x90;
-	const auto id_offset = geometry.format == disk_image_format::d81 ? 0x16 : 0xa2;
-	result.format = geometry.format;
-	result.name = petscii_to_ascii(data + header_offset + name_offset, 16);
-	result.id = petscii_to_ascii(data + header_offset + id_offset, 2);
-	result.free_blocks = count_free_blocks(geometry, data, header_offset);
+	tape_directory result;
+	result.padded_name = field<24>(data + 40);
+	const auto tape_name = unpadded_name(data + 40, 24, true);
+	result.name = petscii_to_ascii(tape_name.data(), tape_name.size());
 
-	int directory_track = data[header_offset];
-	int directory_sector = data[header_offset + 1];
-	std::vector<bool> visited(static_cast<size_t>(geometry.tracks + 1) * visit_stride);
-
-	while (directory_track != 0)
-	{
-		// A damaged chain keeps the entries already listed rather than losing the
-		// whole directory, matching how read_disk_file recovers.
-		const auto index = visit_index(directory_track, directory_sector);
-		if (index >= visited.size() || visited[index]) break;
-		visited[index] = true;
-
-		size_t directory_offset = 0;
-		if (!sector_offset(geometry, directory_track, directory_sector, directory_offset)) break;
-		for (auto slot = 0; slot < 8; ++slot)
-		{
-			const auto* entry = data + directory_offset + slot * 32 + 2;
-			const auto raw_type = entry[0];
-			// A scratched entry's type byte is 0; a DEL file is $80, and a drive lists it.
-			if (raw_type == 0) continue;
-			result.entries.push_back({
-				petscii_to_ascii(entry + 3, 16),
-				file_type_name(raw_type),
-				static_cast<uint16_t>(entry[28] | entry[29] << 8),
-				(raw_type & 0x80) != 0,
-				(raw_type & 0x40) != 0,
-				raw_name(entry + 3, 16),
-				raw_type,
-			});
-		}
-
-		directory_track = data[directory_offset];
-		directory_sector = data[directory_offset + 1];
-	}
-
-	return true;
-}
-
-namespace
-{
-	bool read_disk_file_named(const uint8_t* data, const size_t size, const std::vector<uint8_t>& pattern,
-	                          const name_lookup lookup, std::vector<uint8_t>& result)
-	{
-		result.clear();
-		if (!data) return false;
-		const auto geometry = detect_geometry(size);
-		if (geometry.format == disk_image_format::unknown) return false;
-
-		const auto header_track = geometry.format == disk_image_format::d81 ? 40 : 18;
-		size_t header_offset = 0;
-		if (!sector_offset(geometry, header_track, 0, header_offset)) return false;
-
-		// Walk the directory, collecting each file's first data-block location.
-		std::vector<disk_file_ref> files;
-		int directory_track = data[header_offset];
-		int directory_sector = data[header_offset + 1];
-		std::vector<bool> visited(static_cast<size_t>(geometry.tracks + 1) * visit_stride);
-
-		while (directory_track != 0)
-		{
-			const auto index = visit_index(directory_track, directory_sector);
-			if (index >= visited.size() || visited[index]) break;
-			visited[index] = true;
-
-			size_t directory_offset = 0;
-			if (!sector_offset(geometry, directory_track, directory_sector, directory_offset)) break;
-			for (auto slot = 0; slot < 8; ++slot)
-			{
-				const auto* entry = data + directory_offset + slot * 32 + 2;
-				const auto raw_type = entry[0];
-				if ((raw_type & 0x07) == 0) continue; // DEL / empty slot
-				if (entry[1] == 0) continue;          // no first data block
-				files.push_back({
-					raw_type,
-					entry[1],
-					entry[2],
-					raw_name(entry + 3, 16),
-				});
-			}
-
-			directory_track = data[directory_offset];
-			directory_sector = data[directory_offset + 1];
-		}
-
-		if (files.empty()) return false;
-
-		const disk_file_ref* chosen = choose_file(files, pattern, lookup,
-		                                          [](const disk_file_ref& f) -> const std::vector<uint8_t>&
-		{ return f.name; }, [](const disk_file_ref& f) { return (f.type & 0x07) == 2; });
-		if (!chosen) return false;
-
-		// Follow the file's sector chain.
-		int track = chosen->track;
-		int sector = chosen->sector;
-		std::vector<bool> seen(static_cast<size_t>(geometry.tracks + 1) * visit_stride);
-		while (track != 0)
-		{
-			const auto seen_index = visit_index(track, sector);
-			if (seen_index >= seen.size() || seen[seen_index]) break;
-			seen[seen_index] = true;
-
-			size_t offset = 0;
-			if (!sector_offset(geometry, track, sector, offset)) break;
-			const int next_track = data[offset];
-			const int next_sector = data[offset + 1];
-
-			if (next_track == 0)
-			{
-				// Last block: next_sector is the index of the last used byte. A value of
-				// 1 is a legitimate empty final block (the file ended on a block
-				// boundary); only 0 is corrupt, and either way keep what we already have.
-				for (int i = 2; i <= next_sector && offset + i < geometry.data_size; ++i)
-					result.push_back(data[offset + i]);
-				break;
-			}
-
-			for (int i = 2; i < 256 && offset + i < geometry.data_size; ++i) result.push_back(data[offset + i]);
-			track = next_track;
-			sector = next_sector;
-		}
-
-		return !result.empty();
-	}
-}
-
-bool read_disk_file(const uint8_t* data, const size_t size, const std::string_view filename,
-                    std::vector<uint8_t>& result)
-{
-	return read_disk_file_named(data, size, pattern_bytes(filename), name_lookup::pattern, result);
-}
-
-bool read_disk_file_petscii(const uint8_t* data, const size_t size, const uint8_t* name, const size_t length,
-                            std::vector<uint8_t>& result)
-{
-	return read_disk_file_named(data, size, std::vector<uint8_t>(name, name + length), name_lookup::pattern, result);
-}
-
-bool read_disk_file_entry(const uint8_t* data, const size_t size, const uint8_t* name, const size_t length,
-                          std::vector<uint8_t>& result)
-{
-	return read_disk_file_named(data, size, std::vector<uint8_t>(name, name + length), name_lookup::entry, result);
-}
-
-// A T64 begins with a 64-byte header - a signature starting "C64", the version,
-// the directory's capacity and the entries used, and the tape's name - then
-// 32-byte entries: the entry type, the 1541 file type, the start and end
-// addresses, the data's offset and a 16-byte name at 16. Many archives carry a
-// wrong end address, so a file is cut to what the archive actually holds.
-bool read_tape_directory(const uint8_t* data, const size_t size, std::vector<tape_entry>& entries)
-{
-	entries.clear();
-	constexpr size_t header_size = 64;
-	constexpr size_t entry_size = 32;
-	if (!data || size < header_size || data[0] != 'C' || data[1] != '6' || data[2] != '4') return false;
-
+	// The entries used, but no more than the directory has room for; a room of 0
+	// sets no limit, and some archives leave the count used at 0.
 	const size_t room = static_cast<size_t>(data[34] | data[35] << 8);
 	const size_t used = static_cast<size_t>(data[36] | data[37] << 8);
 	size_t count = room == 0 || room > used ? used : room;
-	if (count == 0) count = 1; // some archives leave the count at zero
-	count = std::min(count, (size - header_size) / entry_size);
+	if (count == 0) count = 1;
+	count = std::min(count, (size - tape_header_size) / tape_entry_size);
 
 	for (size_t i = 0; i < count; ++i)
 	{
-		const auto* entry = data + header_size + i * entry_size;
+		const auto* const entry = data + tape_header_size + i * tape_entry_size;
 		if (entry[0] == 0) continue; // a free slot
 
 		tape_entry file;
+		file.name = unpadded_name(entry + 16, 16, true);
+		file.filename = petscii_to_ascii(file.name.data(), file.name.size());
+		file.padded_name = field<16>(entry + 16);
+		file.type = entry[1] != 0 ? entry[1] : 0x82;
 		file.start_address = static_cast<uint16_t>(entry[2] | entry[3] << 8);
-		const auto end_address = static_cast<uint16_t>(entry[4] | entry[5] << 8);
+		file.end_address = static_cast<uint16_t>(entry[4] | entry[5] << 8);
 		file.offset = static_cast<size_t>(entry[8]) | static_cast<size_t>(entry[9]) << 8 |
 		              static_cast<size_t>(entry[10]) << 16 | static_cast<size_t>(entry[11]) << 24;
-		if (file.offset >= size) continue;
 
-		const size_t available = size - file.offset;
-		file.length = end_address > file.start_address ? end_address - file.start_address : available;
-		file.length = std::min(file.length, available);
-		file.raw_name = raw_name(entry + 16, 16, true);
-		file.filename = petscii_to_ascii(file.raw_name.data(), file.raw_name.size());
-		entries.push_back(std::move(file));
+		// Many archives carry a wrong end address, so a file is cut to what the
+		// archive actually holds.
+		if (file.offset < size)
+		{
+			const size_t available = size - file.offset;
+			file.length = file.end_address > file.start_address ? file.end_address - file.start_address : available;
+			file.length = std::min(file.length, available);
+		}
+		result.entries.push_back(std::move(file));
 	}
 
 	// A file never runs into the one stored after it.
-	for (auto& file : entries)
-		for (const auto& other : entries)
+	for (auto& file : result.entries)
+		for (const auto& other : result.entries)
 			if (other.offset > file.offset && other.offset - file.offset < file.length)
 				file.length = other.offset - file.offset;
 
-	return !entries.empty();
+	return result;
 }
 
-namespace
+result<std::vector<uint8_t>> lib64::read_tape_file(const std::span<const uint8_t> tape,
+                                                   const std::span<const uint8_t> name, const name_match match)
 {
-	bool read_tape_file_named(const uint8_t* data, const size_t size, const std::vector<uint8_t>& pattern,
-	                          const name_lookup lookup, std::vector<uint8_t>& result)
-	{
-		result.clear();
-		std::vector<tape_entry> entries;
-		if (!read_tape_directory(data, size, entries)) return false;
+	auto directory = read_tape_directory(tape);
+	if (!directory) return directory.error();
 
-		const tape_entry* chosen = choose_file(entries, pattern, lookup,
-		                                       [](const tape_entry& f) -> const std::vector<uint8_t>&
-		{ return f.raw_name; }, [](const tape_entry&) { return true; });
-		if (!chosen || chosen->length == 0) return false;
+	// Only a file the archive holds data for can be read.
+	auto& entries = directory->entries;
+	std::erase_if(entries, [](const tape_entry& file) { return file.length == 0; });
 
-		result.resize(chosen->length + 2);
-		result[0] = static_cast<uint8_t>(chosen->start_address & 0xFF);
-		result[1] = static_cast<uint8_t>(chosen->start_address >> 8);
-		std::copy_n(data + chosen->offset, chosen->length, result.begin() + 2);
-		return true;
-	}
-}
+	const auto* const chosen = choose_file(entries, name, match, [](const tape_entry& f) -> const std::vector<uint8_t>&
+	{ return f.name; }, [](const tape_entry&) { return true; });
+	if (!chosen) return error::not_found;
 
-bool read_tape_file(const uint8_t* data, const size_t size, const std::string_view filename,
-                    std::vector<uint8_t>& result)
-{
-	return read_tape_file_named(data, size, pattern_bytes(filename), name_lookup::pattern, result);
-}
-
-bool read_tape_file_petscii(const uint8_t* data, const size_t size, const uint8_t* name, const size_t length,
-                            std::vector<uint8_t>& result)
-{
-	return read_tape_file_named(data, size, std::vector<uint8_t>(name, name + length), name_lookup::pattern, result);
-}
-
-bool read_tape_file_entry(const uint8_t* data, const size_t size, const uint8_t* name, const size_t length,
-                          std::vector<uint8_t>& result)
-{
-	return read_tape_file_named(data, size, std::vector<uint8_t>(name, name + length), name_lookup::entry, result);
+	std::vector<uint8_t> result(chosen->length + 2);
+	result[0] = static_cast<uint8_t>(chosen->start_address & 0xFF);
+	result[1] = static_cast<uint8_t>(chosen->start_address >> 8);
+	std::copy_n(tape.data() + chosen->offset, chosen->length, result.begin() + 2);
+	return result;
 }

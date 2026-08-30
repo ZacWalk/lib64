@@ -2,11 +2,13 @@
 //
 // Core C64 machine implementation: reset, memory banking, the memory bus,
 // CIA timers and keyboard, and the top-level exec/step orchestration that
-// drives the CPU, VIC-II and SID each frame.
+// drives the CPU, VIC-II and SID each frame, behind lib64::machine.
 //
 // http://forum.arduino.cc/index.php?topic=193216.msg1793065#msg1793065
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -14,8 +16,49 @@
 #include <utility>
 
 #include "cpu.h"
-#include "disk.h"
-#include "machine.h"
+#include "debug.h"
+#include "lib64/keyboard.h"
+#include "lib64/media.h"
+#include "machine_state.h"
+
+using namespace lib64;
+
+// What lib64::machine holds: the machine's state, and the key changes queued
+// for the next exec(), which are the host's input rather than chip state.
+struct machine::impl
+{
+	struct queued_key
+	{
+		uint8_t row;
+		uint8_t col;
+		bool pressed;
+	};
+
+	// More than any typist or paste could queue between two frames; past this a
+	// host that has stopped calling exec() gets its changes applied at once.
+	static constexpr size_t max_queued_keys = 512;
+	static constexpr uint8_t restore_row = 0xFF; // a queued RESTORE press, not a matrix key
+
+	machine_state state;
+	std::vector<queued_key> key_queue;
+
+	void set_key(int row, int col, bool pressed);
+	void clear_keys();
+	void push_key(const queued_key& key);
+	void apply_key(const queued_key& key);
+	void flush_keys();
+	void apply_queued_keys();
+};
+
+machine_state& detail::machine_access::state(machine& m) noexcept
+{
+	return m._impl->state;
+}
+
+const machine_state& detail::machine_access::state(const machine& m) noexcept
+{
+	return m._impl->state;
+}
 
 namespace
 {
@@ -59,7 +102,7 @@ void machine_state::reset()
 	vic = vic_chip{};
 	sid.reset();
 	// The machine is PAL; only an NTSC tune runs the chip at the NTSC clock.
-	sid.set_sampling_parameters(sid_clock_pal, sid.sample_rate());
+	sid.set_sampling_parameters(pal_clock_hz, sid.sample_rate());
 	sid.audio_cycle = 0;
 	std::memset(sid_regs, 0, sizeof(sid_regs));
 	sid_player = sid_player_state{}; // any reset leaves the tune front end
@@ -247,7 +290,7 @@ void machine_state::ram_write(const uint16_t address, const uint8_t value)
 	}
 
 	// clang-format off
-	if (address < 0xD400) { write_vic(address, value); return; }
+	if (address < 0xD400) { vic_bus_write(address, value); return; }
 	if (address < 0xD800) { sid_write(address & 0x1F, value); return; }
 	if (address < 0xDC00) { color_ram[address & 0x3FF] = value & 0x0F; return; }
 	if (address < 0xDD00) { write_cia1(address, value); return; }
@@ -271,8 +314,13 @@ uint8_t machine_state::read_vic(const uint16_t address)
 	// The VIC-II has 47 registers at $D000-$D02E and mirrors its 64-byte block
 	// every 64 bytes through $D3FF.
 	const int reg = address & 0x3F;
-	const int32_t raster_line = vic.raster_line;
 	uint8_t* const regs = vic.regs;
+
+	// The raster as the instruction's read cycle finds it, which may be in the
+	// next line.
+	int32_t raster_line = vic.raster_line;
+	if (vic.line_cycle + bus_delay >= CYCLES_PER_RASTER_LINE && ++raster_line >= RASTER_LINES_PER_FRAME)
+		raster_line = 0;
 
 	switch (reg)
 	{
@@ -313,10 +361,13 @@ void machine_state::write_vic(const uint16_t address, const uint8_t value)
 	case 0x11:
 		regs[reg] = value;
 		vic.raster_compare = static_cast<uint16_t>(regs[0x12] | ((value & 0x80) << 1));
+		if (vic.raster_line == 0x30 && (value & 0x10)) vic.bad_lines = true;
+		check_raster_compare();
 		return;
 	case 0x12:
 		regs[reg] = value;
 		vic.raster_compare = static_cast<uint16_t>(((regs[0x11] & 0x80) << 1) | value);
+		check_raster_compare();
 		return;
 	case 0x19:
 		// Acknowledge interrupts: writing 1s clears the matching status bits.
@@ -334,6 +385,19 @@ void machine_state::write_vic(const uint16_t address, const uint8_t value)
 		if (reg < 0x2F) regs[reg] = value;
 		return;
 	}
+}
+
+void machine_state::vic_bus_write(const uint16_t address, const uint8_t value)
+{
+	// The chip runs an instruction's cycles only once it has executed, so a write
+	// in its last cycle waits for tick_vic to reach that cycle, and lands after
+	// whatever the chip does before it.
+	if (bus_delay > 0 && vic.pending_count < static_cast<int>(std::size(vic.pending)))
+	{
+		vic.pending[vic.pending_count++] = {bus_delay, static_cast<uint8_t>(address & 0x3F), value};
+		return;
+	}
+	write_vic(address, value);
 }
 
 // ===========================================================================
@@ -640,6 +704,19 @@ void machine_state::update_vic_irq()
 	update_irq_line();
 }
 
+void machine_state::check_raster_compare()
+{
+	// The compare coming to match the line raises the interrupt, whether the line
+	// moved on or the compare was written, but a line raises it only once.
+	const bool matched = vic.raster_line == vic.raster_compare;
+	if (matched && !vic.raster_matched)
+	{
+		vic.irq_status |= 0x01;
+		update_vic_irq();
+	}
+	vic.raster_matched = matched;
+}
+
 void machine_state::update_irq_line()
 {
 	const bool vic_irq = (vic.irq_status & 0x80) != 0;
@@ -746,67 +823,234 @@ void machine_state::tick_cia(cia_chip& c, const int32_t cycles, const bool is_ci
 	tick_tod(c, cycles, is_cia2);
 }
 
+namespace
+{
+	// Where the parts of a raster line come, in cycles from its start, where
+	// RASTER moves on and is compared for the raster interrupt.
+	constexpr int32_t BAD_LINE_CYCLE = 11;       // BA falls for the character fetches; VC is loaded, RC cleared
+	constexpr int32_t SPRITE_ADVANCE_CYCLE = 15; // each sprite's MCBASE takes its next row
+	constexpr int32_t DRAW_CYCLE = 35;           // halfway through the 40 character fetches, the line is drawn
+	constexpr int32_t SPRITE_DMA_CYCLE = 54;     // sprite DMA turns on at Y; BA falls for sprite 0's fetch
+	constexpr int32_t ROW_CYCLE = 57;            // RC moves on or the display idles; sprites for the next line
+
+	// Each sprite fetches its pointer and row in two cycles of its own: sprites
+	// 0-2 from ROW_CYCLE to the end of the line, 3-7 as the next line begins.
+	constexpr int32_t sprite_fetch_cycle(const int sprite)
+	{
+		return sprite < 3 ? ROW_CYCLE + sprite * 2 : (sprite - 3) * 2;
+	}
+
+	// The cycles sprite fetches take the bus for, bit k the k-th from
+	// SPRITE_DMA_CYCLE: a sprite's two, and three before them as BA falls, shared
+	// where the VIC fetches sprites back to back, so all eight take 19. The first
+	// nine are the line's, the rest the next line's from its start.
+	constexpr int SPRITE_BUS_IN_LINE = CYCLES_PER_RASTER_LINE - SPRITE_DMA_CYCLE;
+	constexpr std::array<uint32_t, 256> make_sprite_bus_cycles()
+	{
+		std::array<uint32_t, 256> bus{};
+		for (int sprites = 0; sprites < 256; ++sprites)
+			for (int sprite = 0; sprite < 8; ++sprite)
+				if (sprites & (1 << sprite)) bus[sprites] |= 0x1Fu << (sprite * 2);
+		return bus;
+	}
+	constexpr std::array<uint32_t, 256> sprite_bus_cycles = make_sprite_bus_cycles();
+
+	constexpr int32_t sprite_bus_cycle(const int bit)
+	{
+		return bit < SPRITE_BUS_IN_LINE ? SPRITE_DMA_CYCLE + bit : bit - SPRITE_BUS_IN_LINE;
+	}
+}
+
 int32_t machine_state::tick_vic(int32_t cycles)
 {
-	// On a bad line the VIC reads the next character row in cycles 15-54 and
-	// the CPU waits; DEN set on raster $30 is what gives a frame bad lines.
-	const auto bad_line = [this]
+	// DEN set on raster $30 gives a frame bad lines: those of $30-$F7 whose low
+	// three bits are YSCROLL.
+	const auto bad_line_condition = [this]
 	{
 		const int32_t line = vic.raster_line;
 		return vic.bad_lines && line >= 0x30 && line <= 0xF7 && (line & 7) == (vic.regs[0x11] & 7);
 	};
 
-	// Each sprite shown on a line costs the CPU two cycles of fetches, and each
-	// of the two groups the VIC fetches them in (0-2 and 3-7) three more while
-	// the CPU is made to stop.
-	const auto sprite_cycles = [this]
+	// The CPU stands still while the VIC holds the bus, so the writes its
+	// instruction has still to make come that much later.
+	int32_t stolen = 0;
+	const auto steal = [&](const int32_t taken)
 	{
-		const uint8_t enabled = vic.regs[0x15];
-		if (enabled == 0) return 0;
-		int32_t total = 0;
-		int group_low = 0, group_high = 0;
-		for (int s = 0; s < 8; ++s)
-		{
-			if ((enabled & (1 << s)) == 0) continue;
-			const int32_t row = vic.raster_line - (vic.regs[1 + s * 2] + 1);
-			const int32_t height = (vic.regs[0x17] & (1 << s)) ? 42 : 21;
-			if (row < 0 || row >= height) continue;
-			total += 2;
-			if (s < 3) group_low = 3;
-			else group_high = 3;
-		}
-		return total + group_low + group_high;
+		stolen += taken;
+		for (int i = 0; i < vic.pending_count; ++i)
+			if (vic.pending[i].delay > 0) vic.pending[i].delay += taken;
 	};
 
-	int32_t stolen = 0;
+	// The sprites' fetches, each in its own cycles, and the runs of cycles they
+	// take the bus for, each from where BA falls for it: from SPRITE_DMA_CYCLE to
+	// the start of the next line. The next of them to come in this line:
+	const auto next_sprite_cycle = [this](const int32_t at)
+	{
+		int32_t due = CYCLES_PER_RASTER_LINE;
+		if (vic.sprite_fetch)
+		{
+			const int32_t c = sprite_fetch_cycle(std::countr_zero(vic.sprite_fetch));
+			if (c >= at) due = c;
+		}
+		if (vic.sprite_bus)
+		{
+			const int32_t c = sprite_bus_cycle(std::countr_zero(vic.sprite_bus));
+			if (c >= at) due = std::min(due, c);
+		}
+		return due;
+	};
+	const auto sprite_events = [&]
+	{
+		const int32_t at = vic.line_cycle;
+		if (vic.sprite_fetch && sprite_fetch_cycle(std::countr_zero(vic.sprite_fetch)) == at)
+		{
+			const int sprite = std::countr_zero(vic.sprite_fetch);
+			if (render_enabled) vic_fetch_sprite(this, sprite);
+			vic.sprite_mc[sprite] = static_cast<uint8_t>((vic.sprite_mc[sprite] + 3) & 63);
+			vic.sprite_fetch = static_cast<uint8_t>(vic.sprite_fetch & (vic.sprite_fetch - 1));
+		}
+		if (vic.sprite_bus && sprite_bus_cycle(std::countr_zero(vic.sprite_bus)) == at)
+		{
+			const int first = std::countr_zero(vic.sprite_bus);
+			const int run = std::countr_one(vic.sprite_bus >> first);
+			steal(run);
+			vic.sprite_bus &= ~(((1u << run) - 1) << first);
+		}
+	};
+
 	while (cycles > 0)
 	{
-		const int32_t from = vic.line_cycle;
-		const int32_t step = std::min(cycles, CYCLES_PER_RASTER_LINE - from);
+		const int32_t at = vic.line_cycle;
+		const int32_t next = at < BAD_LINE_CYCLE         ? BAD_LINE_CYCLE
+		                     : at < SPRITE_ADVANCE_CYCLE ? SPRITE_ADVANCE_CYCLE
+		                     : at < DRAW_CYCLE           ? DRAW_CYCLE
+		                     : at < SPRITE_DMA_CYCLE     ? SPRITE_DMA_CYCLE
+		                     : at < ROW_CYCLE            ? ROW_CYCLE
+		                                                 : CYCLES_PER_RASTER_LINE;
+		int32_t step = std::min({cycles, next - at, next_sprite_cycle(at) - at});
+		for (int i = 0; i < vic.pending_count; ++i) step = std::min(step, vic.pending[i].delay);
 		vic.line_cycle += step;
 		cycles -= step;
+		for (int i = 0; i < vic.pending_count; ++i) vic.pending[i].delay -= step;
 
-		if (vic.raster_line == 0x30 && (vic.regs[0x11] & 0x10)) vic.bad_lines = true;
-		if (from < 15 && vic.line_cycle >= 15 && bad_line()) stolen += 40;
-		if (vic.line_cycle < CYCLES_PER_RASTER_LINE) continue;
-
-		// Render the line just finished, so a raster-IRQ handler has had the
-		// whole line to change VIC registers before they are sampled.
-		vic.line_cycle = 0;
-		if (render_enabled) vic_render_scanline(this, vic.raster_line);
-		vic.last_raster_line = vic.raster_line;
-		if (++vic.raster_line >= RASTER_LINES_PER_FRAME)
+		// What the VIC does in a cycle comes in its first half, before the CPU's
+		// access in the second.
+		if (vic.line_cycle == next)
 		{
-			vic.raster_line = 0;
-			vic.bad_lines = false;
+			const uint8_t* const regs = vic.regs;
+			switch (next)
+			{
+			case BAD_LINE_CYCLE:
+				if (vic.raster_line == 0x30 && (regs[0x11] & 0x10)) vic.bad_lines = true;
+				vic.bad_line = bad_line_condition();
+				vic.vc = vic.vcbase;
+				if (vic.bad_line)
+				{
+					vic.rc = 0;
+					vic.display = true;
+					steal(40);
+				}
+				break;
+
+			case SPRITE_ADVANCE_CYCLE:
+				for (int sprite = 0; sprite < 8 && vic.sprite_dma; ++sprite)
+				{
+					const auto bit = static_cast<uint8_t>(1 << sprite);
+					if (!(vic.sprite_advance & bit)) continue;
+					vic.sprite_mcbase[sprite] = vic.sprite_mc[sprite];
+					if (vic.sprite_mcbase[sprite] == 63) vic.sprite_dma &= static_cast<uint8_t>(~bit);
+				}
+				break;
+
+			case DRAW_CYCLE:
+				if (render_enabled) vic_render_scanline(this, vic.raster_line);
+				break;
+
+			case SPRITE_DMA_CYCLE:
+			{
+				// A sprite's DMA starts only on the line its Y names, so one moved to
+				// a line already passed waits for the next frame. The flip-flop is set
+				// while a sprite is not expanded; an expanded one's holds each row
+				// for two lines.
+				const uint8_t enabled = regs[0x15];
+				const uint8_t expanded = regs[0x17];
+				const auto y = static_cast<uint8_t>(vic.raster_line);
+				for (int sprite = 0; sprite < 8 && (enabled | vic.sprite_dma); ++sprite)
+				{
+					const auto bit = static_cast<uint8_t>(1 << sprite);
+					if ((enabled & bit) && regs[1 + sprite * 2] == y && !(vic.sprite_dma & bit))
+					{
+						vic.sprite_dma |= bit;
+						vic.sprite_mcbase[sprite] = 0;
+						vic.sprite_advance |= bit;
+					}
+					if (!(expanded & bit)) vic.sprite_advance |= bit;
+					else if (vic.sprite_dma & bit) vic.sprite_advance ^= bit;
+				}
+				vic.sprite_bus = sprite_bus_cycles[vic.sprite_dma];
+				break;
+			}
+
+			case ROW_CYCLE:
+			{
+				// A sprite whose DMA is on is shown from the line after its Y, from
+				// the rows it fetches at the end of each line or the start of the
+				// next, until it has fetched 21. Without DMA, MC already holds MCBASE.
+				if (vic.sprite_dma)
+				{
+					const uint8_t enabled = regs[0x15];
+					const auto y = static_cast<uint8_t>(vic.raster_line);
+					for (int sprite = 0; sprite < 8; ++sprite)
+					{
+						const auto bit = static_cast<uint8_t>(1 << sprite);
+						vic.sprite_mc[sprite] = vic.sprite_mcbase[sprite];
+						if (!(vic.sprite_dma & bit)) vic.sprite_shown &= static_cast<uint8_t>(~bit);
+						else if ((enabled & bit) && regs[1 + sprite * 2] == y) vic.sprite_shown |= bit;
+					}
+					vic.sprite_fetch = vic.sprite_dma;
+				}
+				else vic.sprite_shown = 0;
+
+				// The line's 40 fetches moved VC on in display state. After a row's
+				// eighth line the display idles, unless a bad line follows at once.
+				if (vic.display) vic.vc = static_cast<uint16_t>((vic.vc + 40) & 0x3FF);
+				if (vic.rc == 7)
+				{
+					vic.vcbase = vic.vc;
+					vic.display = false;
+				}
+				if (vic.display || bad_line_condition())
+				{
+					vic.rc = static_cast<uint8_t>((vic.rc + 1) & 7);
+					vic.display = true;
+				}
+				break;
+			}
+
+			default: // the line ends, and the next begins
+				vic.line_cycle = 0;
+				if (++vic.raster_line >= RASTER_LINES_PER_FRAME)
+				{
+					vic.raster_line = 0;
+					vic.bad_lines = false;
+					vic.vcbase = 0;
+				}
+				check_raster_compare();
+				break;
+			}
 		}
 
-		if (vic.raster_line == vic.raster_compare)
+		// The sprites' fetches and bus cycles that come in this cycle.
+		sprite_events();
+
+		// Then the CPU's writes made in this cycle.
+		while (vic.pending_count > 0 && vic.pending[0].delay == 0)
 		{
-			vic.irq_status |= 0x01;
-			update_vic_irq();
+			const auto write = vic.pending[0];
+			for (int i = 1; i < vic.pending_count; ++i) vic.pending[i - 1] = vic.pending[i];
+			--vic.pending_count;
+			write_vic(static_cast<uint16_t>(0xD000 | write.reg), write.value);
 		}
-		stolen += sprite_cycles();
 	}
 	return stolen;
 }
@@ -825,93 +1069,36 @@ void machine_state::step_hardware(int32_t cycles)
 	}
 }
 
-uint8_t machine::convert_char(const wchar_t c)
+machine::machine() : _impl(std::make_unique<impl>())
 {
-	if (c == '\"') return 34;
-	// Only ASCII letters fold to upper case; PETSCII control codes (cursor keys,
-	// function keys) must pass through untouched.
-	const auto v = static_cast<uint32_t>(c);
-	if (v >= 'a' && v <= 'z') return static_cast<uint8_t>(v - 'a' + 'A');
-	return static_cast<uint8_t>(v);
 }
 
-void machine::add_char(const wchar_t c)
-{
-	const auto len = _state->RAM[mem_length_of_keyboard_buffer];
+machine::~machine() = default;
 
-	if (len < 10)
-	{
-		_state->RAM[mem_keyboard_buffer + len] = convert_char(c);
-		_state->RAM[mem_length_of_keyboard_buffer] = static_cast<uint8_t>(len + 1);
-	}
+void machine::exec(const int32_t cycles)
+{
+	if (!_impl->key_queue.empty()) _impl->apply_queued_keys();
+	if (_impl->state.sid_player.active) sid_player_step(*this);
+	cpu_exec(&_impl->state, cycles);
 }
 
-void machine::add_key(const machine_key key)
+void machine::exec_frame()
 {
-	switch (key)
-	{
-	case machine_key::back: add_char(20); break;
-	case machine_key::up: add_char(145); break;
-	case machine_key::down: add_char(17); break;
-	case machine_key::left: add_char(157); break;
-	case machine_key::right: add_char(29); break;
-	}
+	// The VIC runs every cycle the clock counts, so RASTER comes round to line 0
+	// as the clock reaches the end of the frame.
+	const auto& vic = _impl->state.vic;
+	exec((RASTER_LINES_PER_FRAME - vic.raster_line) * CYCLES_PER_RASTER_LINE - vic.line_cycle);
 }
 
-machine::machine() : _state(new machine_state())
+int64_t machine::cycles() const noexcept
 {
-	_state->reset();
-}
-
-machine::~machine()
-{
-	delete _state;
-}
-
-bool machine::video_is_invalid() const
-{
-	auto* snap = _state->video_snapshot;
-	const auto* screen = _state->RAM + text_video_mem_offset;
-	const auto* colour = _state->color_ram;
-	const auto border = _state->vic.regs[mem_border_color & 0x3F];
-	const auto background = _state->vic.regs[mem_center_color & 0x3F];
-
-	bool changed = false;
-	if (std::memcmp(snap, screen, 1000) != 0)
-	{
-		std::memcpy(snap, screen, 1000);
-		changed = true;
-	}
-	if (std::memcmp(snap + 1000, colour, 1000) != 0)
-	{
-		std::memcpy(snap + 1000, colour, 1000);
-		changed = true;
-	}
-	if (snap[2000] != border)
-	{
-		snap[2000] = border;
-		changed = true;
-	}
-	if (snap[2001] != background)
-	{
-		snap[2001] = background;
-		changed = true;
-	}
-
-	return changed;
-}
-
-void machine::exec(const int32_t tick_count)
-{
-	if (!_key_queue.empty()) apply_queued_keys();
-	if (_state->sid_player.active) sid_player_step(*this);
-	cpu_exec(_state, tick_count);
+	return _impl->state.clock_ticks;
 }
 
 void machine::reset()
 {
-	clear_keys();
-	_state->reset();
+	_impl->clear_keys();
+	_impl->state.reset();
 }
 
 // On PAL systems, the CIA1 timer will count 16, 421 CPU cycles before doing another interrupt.
@@ -923,27 +1110,30 @@ void machine::reset()
 
 void machine::irq()
 {
-	_state->ext_irq = true;
-	_state->update_irq_line();
+	_impl->state.ext_irq = true;
+	_impl->state.update_irq_line();
 }
 
-bool machine::is_prg(const uint8_t* data, const size_t size)
+result<> machine::check_prg(const std::span<const uint8_t> program) noexcept
 {
-	if (!data || size < 3) return false;
-	const size_t load_addr = static_cast<size_t>(data[0]) | (static_cast<size_t>(data[1]) << 8);
-	return load_addr + (size - 2) <= machine_state::RAM_SIZE;
+	if (program.empty()) return error::empty;
+	if (program.size() < 3) return error::truncated;
+	const size_t load_addr = static_cast<size_t>(program[0]) | (static_cast<size_t>(program[1]) << 8);
+	if (load_addr + (program.size() - 2) > machine_state::RAM_SIZE) return error::malformed;
+	return {};
 }
 
-bool machine::load_prg(const uint8_t* data, const size_t size)
+result<> machine::load_prg(const std::span<const uint8_t> program)
 {
-	if (!is_prg(data, size)) return false;
+	if (const auto checked = check_prg(program); !checked) return checked;
 
-	const uint16_t load_addr = static_cast<uint16_t>(data[0]) | (static_cast<uint16_t>(data[1]) << 8);
-	const size_t payload = size - 2;
+	auto& s = _impl->state;
+	const uint16_t load_addr = static_cast<uint16_t>(program[0]) | (static_cast<uint16_t>(program[1]) << 8);
+	const size_t payload = program.size() - 2;
 
-	std::memcpy(_state->RAM + load_addr, data + 2, payload);
+	std::memcpy(s.RAM + load_addr, program.data() + 2, payload);
 	// A program loading over $00/$01 changes the processor port latch/DDR.
-	_state->update_memory_map();
+	s.update_memory_map();
 
 	// If this is a BASIC program (load address $0801), fix up the
 	// BASIC end-of-program / variable / array / string pointers and
@@ -951,104 +1141,100 @@ bool machine::load_prg(const uint8_t* data, const size_t size)
 	if (load_addr == 0x0801)
 	{
 		const uint16_t end = static_cast<uint16_t>(load_addr + payload);
-		_state->RAM[0x2D] = end & 0xFF; // start of variables (=end of BASIC)
-		_state->RAM[0x2E] = (end >> 8) & 0xFF;
-		_state->RAM[0x2F] = end & 0xFF; // start of arrays
-		_state->RAM[0x30] = (end >> 8) & 0xFF;
-		_state->RAM[0x31] = end & 0xFF; // end of arrays
-		_state->RAM[0x32] = (end >> 8) & 0xFF;
+		s.RAM[0x2D] = end & 0xFF; // start of variables (=end of BASIC)
+		s.RAM[0x2E] = (end >> 8) & 0xFF;
+		s.RAM[0x2F] = end & 0xFF; // start of arrays
+		s.RAM[0x30] = (end >> 8) & 0xFF;
+		s.RAM[0x31] = end & 0xFF; // end of arrays
+		s.RAM[0x32] = (end >> 8) & 0xFF;
 
 		// Clear the keyboard buffer and inject RUN<RETURN>.
 		constexpr char run[] = {'R', 'U', 'N', 13};
-		for (int i = 0; i < 4; i++) _state->RAM[mem_keyboard_buffer + i] = static_cast<uint8_t>(run[i]);
-		_state->RAM[mem_length_of_keyboard_buffer] = 4;
+		for (int i = 0; i < 4; i++) s.RAM[mem_keyboard_buffer + i] = static_cast<uint8_t>(run[i]);
+		s.RAM[mem_length_of_keyboard_buffer] = 4;
 	}
 
-	return true;
+	return {};
 }
 
 void machine::set_render_enabled(const bool enabled)
 {
-	_state->render_enabled = enabled;
+	_impl->state.render_enabled = enabled;
 }
 
-const uint32_t* machine::framebuffer() const
+std::span<const uint32_t, frame_width * frame_height> machine::framebuffer() const noexcept
 {
-	return _state->framebuffer;
+	return std::span<const uint32_t, frame_width * frame_height>(_impl->state.framebuffer);
 }
 
-void machine::set_joystick(const int port, const bool up, const bool down, const bool left, const bool right,
-                           const bool fire)
+uint8_t machine::peek(const uint16_t address) const noexcept
 {
-	uint8_t value = 0xFF; // bits active low
-	if (up) value &= ~0x01;
-	if (down) value &= ~0x02;
-	if (left) value &= ~0x04;
-	if (right) value &= ~0x08;
-	if (fire) value &= ~0x10;
-
-	if (port == 1) _state->joystick1 = value;
-	else if (port == 2) _state->joystick2 = value;
+	return debug_peek(&_impl->state, address);
 }
 
-void machine::press_stop(const bool pressed)
+debug_snapshot machine::capture_debug() const
 {
-	// RUN/STOP is at keyboard-matrix row 7, column 7.
-	set_key(7, 7, pressed);
+	debug_snapshot out;
+	debug_capture(&_impl->state, out);
+	return out;
 }
 
-void machine::set_key(const int row, const int col, const bool pressed)
+void machine::set_joystick(const int port, const uint8_t pressed)
 {
-	if (row < 0 || row > 7 || col < 0 || col > 7) return;
-	if (pressed) _state->key_matrix[row] &= static_cast<uint8_t>(~(1u << col));
-	else _state->key_matrix[row] |= static_cast<uint8_t>(1u << col);
+	// The CIA reads the lines active low.
+	const auto lines = static_cast<uint8_t>(~(pressed & 0x1F));
+	if (port == 1) _impl->state.joystick1 = lines;
+	else if (port == 2) _impl->state.joystick2 = lines;
 }
 
-void machine::clear_keys()
+uint8_t machine::joystick(const int port) const noexcept
 {
-	for (auto& row : _state->key_matrix) row = 0xFF;
-	_key_queue.clear();
+	const auto& s = _impl->state;
+	const uint8_t lines = port == 1 ? s.joystick1 : port == 2 ? s.joystick2 : 0xFF;
+	return static_cast<uint8_t>(~lines & 0x1F);
 }
 
-void machine::queue_key(const int row, const int col, const bool pressed)
+void machine::impl::set_key(const int row, const int col, const bool pressed)
 {
 	if (row < 0 || row > 7 || col < 0 || col > 7) return;
-	push_queued_key({static_cast<uint8_t>(row), static_cast<uint8_t>(col), pressed});
+	if (pressed) state.key_matrix[row] &= static_cast<uint8_t>(~(1u << col));
+	else state.key_matrix[row] |= static_cast<uint8_t>(1u << col);
 }
 
-void machine::press_restore()
+void machine::impl::clear_keys()
 {
-	push_queued_key({restore_row, 0, true});
+	for (auto& row : state.key_matrix) row = 0xFF;
+	key_queue.clear();
 }
 
-void machine::push_queued_key(const queued_key& key)
+void machine::impl::push_key(const queued_key& key)
 {
-	if (_key_queue.size() >= max_queued_keys) flush_keys();
-	_key_queue.push_back(key);
+	if (key_queue.size() >= max_queued_keys) flush_keys();
+	key_queue.push_back(key);
 }
 
-void machine::apply_queued_key(const queued_key& key)
+void machine::impl::apply_key(const queued_key& key)
 {
 	if (key.row != restore_row) set_key(key.row, key.col, key.pressed);
-	else if (_state->cia2.nmi_line) _state->nmi_pending = true; // the RESTORE edge
+	else if (state.cia2.nmi_line) state.nmi_pending = true; // the RESTORE edge
 }
 
-void machine::flush_keys()
+void machine::impl::flush_keys()
 {
-	for (const auto& key : _key_queue) apply_queued_key(key);
-	_key_queue.clear();
+	for (const auto& key : key_queue) apply_key(key);
+	key_queue.clear();
 }
 
 // Stops at the first change for a key that has already changed in this call, so
 // that change, and everything queued after it, waits for the next exec().
-void machine::apply_queued_keys()
+void machine::impl::apply_queued_keys()
 {
 	uint64_t changed = 0;
 	bool restored = false;
 	size_t used = 0;
-	for (; used < _key_queue.size(); ++used)
+	for (; used < key_queue.size(); ++used)
 	{
-		const auto& key = _key_queue[used];
+		const auto& key = key_queue[used];
 		if (key.row == restore_row)
 		{
 			if (restored) break;
@@ -1060,22 +1246,54 @@ void machine::apply_queued_keys()
 			if (changed & bit) break;
 			changed |= bit;
 		}
-		apply_queued_key(key);
+		apply_key(key);
 	}
-	_key_queue.erase(_key_queue.begin(), _key_queue.begin() + static_cast<std::ptrdiff_t>(used));
+	key_queue.erase(key_queue.begin(), key_queue.begin() + static_cast<std::ptrdiff_t>(used));
 }
 
-bool machine::load_crt(const uint8_t* data, const size_t size)
+void machine::set_key(const int row, const int col, const bool pressed)
 {
-	if (!_state->cart.load(data, size)) return false;
-	_state->reset(); // cold-start so the machine boots from the cartridge
-	return true;
+	_impl->set_key(row, col, pressed);
+}
+
+void machine::queue_key(const int row, const int col, const bool pressed)
+{
+	if (row < 0 || row > 7 || col < 0 || col > 7) return;
+	_impl->push_key({static_cast<uint8_t>(row), static_cast<uint8_t>(col), pressed});
+}
+
+void machine::flush_keys()
+{
+	_impl->flush_keys();
+}
+
+void machine::clear_keys()
+{
+	_impl->clear_keys();
+}
+
+bool machine::key_held(const int row, const int col) const noexcept
+{
+	if (row < 0 || row > 7 || col < 0 || col > 7) return false;
+	return (_impl->state.key_matrix[row] & (1u << col)) == 0;
+}
+
+void machine::press_restore()
+{
+	_impl->push_key({impl::restore_row, 0, true});
+}
+
+result<> machine::load_crt(const std::span<const uint8_t> image)
+{
+	if (const auto loaded = _impl->state.cart.load(image); !loaded) return loaded;
+	_impl->state.reset(); // cold-start so the machine boots from the cartridge
+	return {};
 }
 
 void machine::eject_crt()
 {
-	_state->cart.eject();
-	_state->reset();
+	_impl->state.cart.eject();
+	_impl->state.reset();
 }
 
 // ===========================================================================
@@ -1133,12 +1351,12 @@ namespace
 			const size_t digits = entry.blocks >= 100 ? 3 : entry.blocks >= 10 ? 2 : 1;
 			std::string text(4 - digits, ' ');
 			text += '"';
-			text.append(entry.raw_name.begin(), entry.raw_name.end());
+			text.append(entry.name.begin(), entry.name.end());
 			text += '"';
-			text.append(16 - std::min<size_t>(16, entry.raw_name.size()), ' ');
-			text += entry.closed ? ' ' : '*';
-			text += entry.type;
-			if (entry.locked) text += '<';
+			text.append(16 - std::min<size_t>(16, entry.name.size()), ' ');
+			text += entry.closed() ? ' ' : '*';
+			text += entry.type_name();
+			if (entry.locked()) text += '<';
 			add_line(entry.blocks, text);
 		}
 
@@ -1169,17 +1387,21 @@ namespace
 	// and BASIC reads back the PETSCII each one stands for, so only the bytes that
 	// survive the trip, and that the drive does not take as punctuation, are typed
 	// as themselves; the rest are typed as '?', which a drive matches with any one.
-	std::string typed_load_name(const uint8_t* name, const size_t length)
+	std::string typed_load_name(const std::span<const uint8_t> name)
 	{
 		std::string typed;
-		for (size_t i = 0; i < length; ++i)
+		for (const uint8_t c : name)
 		{
-			const uint8_t c = name[i];
 			const bool typeable = ((c >= 0x20 && c <= 0x5F) || (c >= 0xA1 && c <= 0xDF)) && c != '"' && c != ',' &&
 			                      c != ':';
 			typed.push_back(static_cast<char>(typeable ? c : '?'));
 		}
 		return typed;
+	}
+
+	std::span<const uint8_t> bytes_of(const std::string_view text)
+	{
+		return {reinterpret_cast<const uint8_t*>(text.data()), text.size()};
 	}
 }
 
@@ -1195,28 +1417,22 @@ bool machine_state::kernal_load()
 
 	const auto name = load_file_name(this);
 	std::vector<uint8_t> prg;
-	bool found = false;
 
-	if (!autostart_entry.empty() && name == typed_load_name(autostart_entry.data(), autostart_entry.size()))
+	if (!autostart_entry.empty() && name == typed_load_name(autostart_entry))
 	{
 		// The LOAD autostart_disk typed reads the entry it was typed for, where a
 		// drive would take the typed name as a pattern another file may match
 		// first, or a leading '$' as the directory.
-		found = read_disk_file_entry(disk.data(), disk.size(), autostart_entry.data(), autostart_entry.size(), prg);
+		prg = read_disk_file(disk, autostart_entry, name_match::exact).value();
 		autostart_entry.clear();
 	}
 	else if (name.starts_with("$"))
 	{
-		if (disk_directory dir; read_disk_directory(disk.data(), disk.size(), dir))
-		{
-			prg = directory_listing(dir);
-			found = true;
-		}
+		if (const auto dir = read_disk_directory(disk)) prg = directory_listing(*dir);
 	}
 	else
 	{
-		found = read_disk_file_petscii(disk.data(), disk.size(), reinterpret_cast<const uint8_t*>(name.data()),
-		                               name.size(), prg);
+		prg = read_disk_file(disk, bytes_of(name)).value();
 	}
 
 	// Return through the RTS that the caller of LOAD is waiting on either way.
@@ -1228,7 +1444,7 @@ bool machine_state::kernal_load()
 	cpu.sp = static_cast<uint8_t>(cpu.sp + 2);
 	cpu.pc = static_cast<uint16_t>(ret + 1);
 
-	if (!found || prg.size() < 3)
+	if (prg.size() < 3)
 	{
 		cpu.a = KERNAL_FILE_NOT_FOUND;
 		cpu.set_carry();
@@ -1258,23 +1474,23 @@ bool machine_state::kernal_load()
 	return true;
 }
 
-bool machine::insert_disk(const uint8_t* data, const size_t size)
+result<> machine::insert_disk(const std::span<const uint8_t> image)
 {
-	if (disk_directory probe; !data || !read_disk_directory(data, size, probe)) return false;
-	_state->disk.assign(data, data + size);
-	_state->autostart_entry.clear();
-	return true;
+	if (const auto probe = read_disk_directory(image); !probe) return probe.error();
+	_impl->state.disk.assign(image.begin(), image.end());
+	_impl->state.autostart_entry.clear();
+	return {};
 }
 
 void machine::eject_disk()
 {
-	_state->disk.clear();
-	_state->autostart_entry.clear();
+	_impl->state.disk.clear();
+	_impl->state.autostart_entry.clear();
 }
 
-bool machine::has_disk() const
+bool machine::has_disk() const noexcept
 {
-	return !_state->disk.empty();
+	return !_impl->state.disk.empty();
 }
 
 // ===========================================================================
@@ -1308,11 +1524,11 @@ namespace
 	}
 
 	// A .p00 is a 26-byte "C64File" header in front of a .prg.
-	std::pair<const uint8_t*, size_t> strip_p00(const uint8_t* data, const size_t size)
+	std::span<const uint8_t> strip_p00(const std::span<const uint8_t> file)
 	{
 		constexpr size_t header = 26;
-		if (data && size > header + 2 && std::memcmp(data, "C64File", 7) == 0) return {data + header, size - header};
-		return {data, size};
+		if (file.size() > header + 2 && std::memcmp(file.data(), "C64File", 7) == 0) return file.subspan(header);
+		return file;
 	}
 }
 
@@ -1358,109 +1574,144 @@ void machine_state::editor_waiting()
 	typing_deadline = clock_ticks + TYPING_CYCLES;
 }
 
-void machine::type_text(const uint8_t* petscii, const size_t length)
+void machine::type_text(const std::span<const uint8_t> petscii)
 {
-	if (!petscii || length == 0) return;
-	for (size_t i = 0; i < length; ++i) _state->typing.push_back(petscii[i]);
-	_state->typing_deadline = std::max(_state->typing_deadline, _state->clock_ticks + TYPING_CYCLES);
+	if (petscii.empty()) return;
+	auto& s = _impl->state;
+	s.typing.insert(s.typing.end(), petscii.begin(), petscii.end());
+	s.typing_deadline = std::max(s.typing_deadline, s.clock_ticks + TYPING_CYCLES);
 }
 
-bool machine::autostart_disk(const uint8_t* image, const size_t size, const uint8_t* name, const size_t name_length)
+result<> machine::autostart_disk(const std::span<const uint8_t> image, const std::span<const uint8_t> name)
 {
-	if (!name || name_length == 0) return false;
+	if (const auto probe = read_disk_directory(image); !probe) return probe.error();
 
 	// A name an entry has, exactly as the directory stores it, starts that entry;
-	// any other is a pattern, as LOAD takes one.
-	std::vector<uint8_t> file;
-	const bool entry = read_disk_file_entry(image, size, name, name_length, file);
-	if (!entry && !read_disk_file_petscii(image, size, name, name_length, file)) return false;
-	if (file.size() < 3 || !insert_disk(image, size)) return false;
+	// any other is a pattern, as LOAD takes one, and none is the first program.
+	auto file = name.empty() ? result<std::vector<uint8_t>>(error::not_found)
+	                         : read_disk_file(image, name, name_match::exact);
+	const bool entry = file.has_value();
+	if (!entry) file = read_disk_file(image, name);
+	if (!file) return file.error();
+	if (file->size() < 3) return error::malformed;
+	if (const auto inserted = insert_disk(image); !inserted) return inserted;
 
 	reset();
-	if (entry) _state->autostart_entry.assign(name, name + name_length);
+	auto& s = _impl->state;
+	if (entry) s.autostart_entry.assign(name.begin(), name.end());
 
-	auto& typing = _state->typing;
-	append(typing, "LOAD\"");
-	append(typing, typed_load_name(name, name_length));
-	append(typing, "\",8,1");
-	typing.push_back(0x0D);
-	append_start_command(typing, static_cast<uint16_t>(file[0] | file[1] << 8), file.size() - 2);
-	_state->typing_deadline = _state->clock_ticks + BOOT_CYCLES;
-	return true;
+	append(s.typing, "LOAD\"");
+	append(s.typing, name.empty() ? std::string("*") : typed_load_name(name));
+	append(s.typing, "\",8,1");
+	s.typing.push_back(0x0D);
+	append_start_command(s.typing, static_cast<uint16_t>((*file)[0] | (*file)[1] << 8), file->size() - 2);
+	s.typing_deadline = s.clock_ticks + BOOT_CYCLES;
+	return {};
 }
 
-bool machine::autostart_prg(const uint8_t* data, const size_t size)
+result<> machine::autostart_prg(const std::span<const uint8_t> program)
 {
-	const auto [program, length] = strip_p00(data, size);
-	if (!is_prg(program, length)) return false;
+	const auto stripped = strip_p00(program);
+	if (const auto checked = check_prg(stripped); !checked) return checked;
 
 	reset();
-	_state->pending_prg.assign(program, program + length);
-	_state->typing_deadline = _state->clock_ticks + BOOT_CYCLES;
-	return true;
+	auto& s = _impl->state;
+	s.pending_prg.assign(stripped.begin(), stripped.end());
+	s.typing_deadline = s.clock_ticks + BOOT_CYCLES;
+	return {};
 }
 
-bool machine::autostarting() const
+result<> machine::autostart(const std::span<const uint8_t> file, const std::span<const uint8_t> entry)
 {
-	const bool pending = !_state->pending_prg.empty() || !_state->typing.empty();
-	return pending && _state->clock_ticks <= _state->typing_deadline;
+	switch (identify(file))
+	{
+	case media_kind::disk: return autostart_disk(file, entry);
+	case media_kind::tape:
+	{
+		// As for a disk: the entry stored under the name, else the name as a pattern.
+		auto program = entry.empty() ? result<std::vector<uint8_t>>(error::not_found)
+		                             : read_tape_file(file, entry, name_match::exact);
+		if (!program) program = read_tape_file(file, entry);
+		if (!program) return program.error();
+		return autostart_prg(*program);
+	}
+	case media_kind::cartridge: return load_crt(file);
+	case media_kind::program: return autostart_prg(file);
+	case media_kind::sid: return load_sid(file);
+	case media_kind::unknown: break;
+	}
+	return file.empty() ? error::empty : error::unrecognised;
+}
+
+bool machine::autostarting() const noexcept
+{
+	const auto& s = _impl->state;
+	const bool pending = !s.pending_prg.empty() || !s.typing.empty();
+	return pending && s.clock_ticks <= s.typing_deadline;
 }
 
 void machine::set_audio_enabled(const bool enabled)
 {
-	_state->audio_enabled = enabled;
+	auto& s = _impl->state;
+	s.audio_enabled = enabled;
 	// Sync the SID's audio clock to the current CPU cycle so the first
 	// generate_audio() call only renders one frame's worth of samples.
-	_state->sid.audio_cycle = _state->clock_ticks;
+	s.sid.audio_cycle = s.clock_ticks;
 }
 
 void machine::set_sid_model(const sid_model model)
 {
-	_state->sid.set_chip_model(model);
+	_impl->state.sid.set_chip_model(model);
 }
 
 void machine::set_audio_sample_rate(const uint32_t hz)
 {
-	_state->sid.set_sampling_parameters(_state->sid.clock_rate(), hz);
+	_impl->state.sid.set_sampling_parameters(_impl->state.sid.clock_rate(), hz);
 }
 
-uint32_t machine::audio_sample_rate() const
+uint32_t machine::audio_sample_rate() const noexcept
 {
-	return static_cast<uint32_t>(_state->sid.sample_rate());
+	return static_cast<uint32_t>(_impl->state.sid.sample_rate());
 }
 
-int machine::generate_audio(int16_t* buffer, const int max_samples)
+size_t machine::generate_audio(const std::span<int16_t> out)
 {
-	if (!_state->audio_enabled || !buffer || max_samples <= 0) return 0;
+	auto& s = _impl->state;
+	if (!s.audio_enabled || out.empty()) return 0;
 
-	const int64_t now = _state->clock_ticks;
-	const int64_t start = _state->sid.audio_cycle;
+	const int64_t now = s.clock_ticks;
+	const int64_t start = s.sid.audio_cycle;
 	int64_t cycles = now - start;
-	_state->sid.audio_cycle = now;
+	s.sid.audio_cycle = now;
 	if (cycles <= 0) return 0;
 	// Guard against a huge span (e.g. after a reset) narrowing badly and stalling.
 	constexpr int64_t max_cycles = 1'000'000;
 	if (cycles > max_cycles) cycles = max_cycles;
 
-	_state->sid.begin_frame();
-	return _state->sid.clock(static_cast<int>(cycles), buffer, start, max_samples);
+	// More than a run of a million cycles ever makes at the highest rate.
+	const auto room = static_cast<int>(std::min<size_t>(out.size(), 1u << 20));
+	s.sid.begin_frame();
+	return static_cast<size_t>(std::max(0, s.sid.clock(static_cast<int>(cycles), out.data(), start, room)));
 }
 
-void machine::capture_sid(sid_snapshot& out) const
+sid_snapshot machine::capture_sid() const noexcept
 {
-	std::memcpy(out.regs, _state->sid_regs, sizeof(out.regs));
-	std::memcpy(out.writes, _state->sid_writes, sizeof(out.writes));
-	for (int v = 0; v < 3; ++v) out.envelope[v] = _state->sid.envelope_level(v);
+	const auto& s = _impl->state;
+	sid_snapshot out;
+	std::memcpy(out.regs, s.sid_regs, sizeof(out.regs));
+	std::memcpy(out.writes, s.sid_writes, sizeof(out.writes));
+	for (int v = 0; v < 3; ++v) out.envelope[v] = s.sid.envelope_level(v);
+	return out;
 }
 
 void machine::set_sid_voice_muted(const int voice, const bool muted)
 {
-	_state->sid.set_voice_muted(voice, muted);
+	_impl->state.sid.set_voice_muted(voice, muted);
 }
 
-bool machine::sid_voice_muted(const int voice) const
+bool machine::sid_voice_muted(const int voice) const noexcept
 {
-	return _state->sid.voice_muted(voice);
+	return _impl->state.sid.voice_muted(voice);
 }
 
 namespace
@@ -1496,45 +1747,52 @@ namespace
 
 	// --- The player's text front end ----------------------------------------
 
-	// Copy one of the header's 32-byte fields into a NUL-terminated string,
-	// mapping anything unprintable to a space and trimming the padding.
-	void sid_header_text(char (&out)[33], const uint8_t* src)
+	// One of the header's 32-byte fields as text: up to its NUL, anything
+	// unprintable as a space, and the padding trimmed.
+	std::string sid_header_text(const uint8_t* src)
 	{
-		int len = 0;
-		for (int i = 0; i < 32; ++i)
-		{
-			const uint8_t c = src[i];
-			if (c == 0) break;
-			out[len++] = (c >= 0x20 && c < 0x7F) ? static_cast<char>(c) : ' ';
-		}
-		while (len > 0 && out[len - 1] == ' ') --len;
-		out[len] = '\0';
+		std::string text;
+		for (int i = 0; i < 32 && src[i] != 0; ++i)
+			text.push_back(src[i] >= 0x20 && src[i] < 0x7F ? static_cast<char>(src[i]) : ' ');
+		while (!text.empty() && text.back() == ' ') text.pop_back();
+		return text;
 	}
 
-	// A validated PSID/RSID image: the header as parse_sid() reports it, plus
+	// The player paints its fields from NUL-terminated copies.
+	void copy_text(char (&out)[33], const std::string& text)
+	{
+		const auto length = std::min<size_t>(text.size(), 32);
+		std::memcpy(out, text.data(), length);
+		out[length] = '\0';
+	}
+
+	// A validated PSID/RSID image: the header as read_sid_tune() reports it, plus
 	// where the C64 program sits in the file and the header's speed word.
 	struct sid_image
 	{
-		sid_tune_info info;
-		const uint8_t* program = nullptr;
-		size_t program_len = 0;
+		sid_tune info;
+		std::span<const uint8_t> program;
 		uint32_t speed = 0;
 	};
 
-	bool read_sid_image(const uint8_t* data, const size_t size, sid_image& out)
+	error read_sid_image(const std::span<const uint8_t> file, sid_image& out)
 	{
-		if (!data || size < 0x7C) return false;
+		const auto* const data = file.data();
+		const auto size = file.size();
+		if (size == 0) return error::empty;
 
-		const uint32_t magic = sid_be32(data);
 		constexpr uint32_t PSID = 0x50534944; // "PSID"
 		constexpr uint32_t RSID = 0x52534944; // "RSID"
-		if (magic != PSID && magic != RSID) return false;
+		const uint32_t magic = size >= 4 ? sid_be32(data) : 0;
+		if (magic != PSID && magic != RSID) return error::unrecognised;
+		if (size < 0x7C) return error::truncated;
 
-		sid_tune_info& info = out.info;
+		sid_tune& info = out.info;
 		info.rsid = magic == RSID;
 		info.version = sid_be16(data + 4);
 		const uint16_t data_offset = sid_be16(data + 6);
-		if (data_offset < 0x76 || data_offset >= size) return false;
+		if (data_offset < 0x76) return error::malformed;
+		if (data_offset >= size) return error::truncated;
 
 		const uint16_t load_address = sid_be16(data + 8);
 		uint16_t init_address = sid_be16(data + 10);
@@ -1542,18 +1800,16 @@ namespace
 		const uint16_t start_song = sid_be16(data + 16);
 		const uint16_t flags = info.version >= 2 ? sid_be16(data + 118) : 0;
 
-		const uint8_t* program = data + data_offset;
-		size_t program_len = size - data_offset;
+		auto program = file.subspan(data_offset);
 		uint16_t actual_load = load_address;
 		if (load_address == 0)
 		{
-			if (program_len < 2) return false;
+			if (program.size() < 2) return error::truncated;
 			actual_load = static_cast<uint16_t>(program[0] | (program[1] << 8));
-			program += 2;
-			program_len -= 2;
+			program = program.subspan(2);
 		}
 		if (init_address == 0) init_address = actual_load;
-		if (static_cast<size_t>(actual_load) + program_len > machine_state::RAM_SIZE) return false;
+		if (static_cast<size_t>(actual_load) + program.size() > machine_state::RAM_SIZE) return error::malformed;
 
 		// The header fields are untrusted, so clamp the tune count into a range
 		// the driver's LDA #song can encode.
@@ -1565,14 +1821,13 @@ namespace
 		info.load_address = actual_load;
 		info.init_address = init_address;
 		info.play_address = sid_be16(data + 12);
-		sid_header_text(info.title, data + 0x16);
-		sid_header_text(info.author, data + 0x36);
-		sid_header_text(info.released, data + 0x56);
+		info.title = sid_header_text(data + 0x16);
+		info.author = sid_header_text(data + 0x36);
+		info.released = sid_header_text(data + 0x56);
 
 		out.program = program;
-		out.program_len = program_len;
 		out.speed = sid_be32(data + 18);
-		return true;
+		return error::none;
 	}
 
 	// A 1 KB page in VIC bank 0 for the player's text screen that the tune image
@@ -1733,54 +1988,48 @@ namespace
 		w.text(6, 23, "STOP AND RETURN TO BASIC", 12);
 	}
 
-	// C64 keyboard matrix positions (row = PA line, col = PB line) of "1".."9"
-	// and "X", the player's only controls.
-	constexpr struct
-	{
-		uint8_t row, col;
-	} SID_DIGIT_KEYS[9] = {
-		{7, 0}, {7, 3}, {1, 0}, {1, 3}, {2, 0}, {2, 3}, {3, 0}, {3, 3}, {4, 0},
-	};
-	constexpr uint8_t SID_KEY_X_ROW = 2;
-	constexpr uint8_t SID_KEY_X_COL = 7;
+	// The player's only controls: 1-9 pick a sub-tune and X stops it.
+	constexpr key sid_song_keys[] = {key::digit_1, key::digit_2, key::digit_3, key::digit_4, key::digit_5,
+	                                 key::digit_6, key::digit_7, key::digit_8, key::digit_9};
 
-	bool sid_key_pressed_now(const machine_state& s, uint8_t row, uint8_t col)
+	bool sid_key_pressed_now(const machine_state& s, const key k)
 	{
-		const uint8_t mask = static_cast<uint8_t>(1 << col); // matrix bits are active low
-		return (s.key_matrix[row] & mask) == 0 && (s.sid_player.prev_keys[row] & mask) != 0;
+		const key_position at = key_positions(k).positions[0];
+		const uint8_t mask = static_cast<uint8_t>(1 << at.col); // matrix bits are active low
+		return (s.key_matrix[at.row] & mask) == 0 && (s.sid_player.prev_keys[at.row] & mask) != 0;
 	}
 
 	void sid_player_step(machine& m)
 	{
-		machine_state& s = *m._state;
+		machine_state& s = detail::machine_access::state(m);
 		sid_player_state& p = s.sid_player;
 
 		int select = 0;
 		for (int i = 0; i < 9 && i < p.songs; ++i)
-			if (sid_key_pressed_now(s, SID_DIGIT_KEYS[i].row, SID_DIGIT_KEYS[i].col)) select = i + 1;
-		const bool stop = sid_key_pressed_now(s, SID_KEY_X_ROW, SID_KEY_X_COL);
+			if (sid_key_pressed_now(s, sid_song_keys[i])) select = i + 1;
+		const bool stop = sid_key_pressed_now(s, key::x);
 		std::memcpy(p.prev_keys, s.key_matrix, sizeof(p.prev_keys));
 
+		// The tune was read once already, so another of its sub-tunes plays.
 		if (stop) m.stop_sid();
-		else if (select && select != p.song) m.sid_select_song(select);
+		else if (select && select != p.song) (void)m.sid_select_song(select);
 		else sid_player_paint(s);
 	}
 }
 
-bool machine::parse_sid(const uint8_t* data, const size_t size, sid_tune_info& out)
+result<sid_tune> lib64::read_sid_tune(const std::span<const uint8_t> file)
 {
 	sid_image image;
-	if (!read_sid_image(data, size, image)) return false;
-	out = image.info;
-	return true;
+	if (const auto failure = read_sid_image(file, image); failure != error::none) return failure;
+	return std::move(image.info);
 }
 
-bool machine::load_sid(const uint8_t* data, const size_t size, const int song)
+result<> machine::load_sid(const std::span<const uint8_t> file, const int song)
 {
 	sid_image image;
-	if (!read_sid_image(data, size, image)) return false;
+	if (const auto failure = read_sid_image(file, image); failure != error::none) return failure;
 
-	const sid_tune_info& info = image.info;
+	const sid_tune& info = image.info;
 	const bool is_rsid = info.rsid;
 	const bool is_ntsc = info.ntsc;
 	const uint16_t actual_load = info.load_address;
@@ -1794,14 +2043,16 @@ bool machine::load_sid(const uint8_t* data, const size_t size, const int song)
 	if (song_number < 1) song_number = 1;
 	const uint8_t song0 = static_cast<uint8_t>(song_number - 1);
 
+	auto& s = _impl->state;
+
 	// Fresh machine, then load the tune image and the player driver.
-	_state->reset();
-	_state->sid.set_chip_model(info.chip_8580 ? sid_model::mos8580 : sid_model::mos6581);
+	s.reset();
+	s.sid.set_chip_model(info.chip_8580 ? sid_model::mos8580 : sid_model::mos6581);
 	// An NTSC tune's frequencies were written for the NTSC clock: run the chip
 	// at it, so the pitch is right, and the play routine at NTSC rates below.
-	_state->sid.set_sampling_parameters(is_ntsc ? sid_clock_ntsc : sid_clock_pal, _state->sid.sample_rate());
+	s.sid.set_sampling_parameters(is_ntsc ? ntsc_clock_hz : pal_clock_hz, s.sid.sample_rate());
 
-	std::memcpy(_state->RAM + actual_load, image.program, image.program_len);
+	std::memcpy(s.RAM + actual_load, image.program.data(), image.program.size());
 
 	const bool use_cia = ((speed >> (song0 < 32 ? song0 : 31)) & 1) != 0;
 	// The KERNAL's 60 Hz timer for a CIA-timed tune. The emulated VIC is PAL, so
@@ -1815,7 +2066,7 @@ bool machine::load_sid(const uint8_t* data, const size_t size, const int song)
 	auto emit = [&](uint16_t addr, std::initializer_list<int> bytes)
 	{
 		uint16_t p = addr;
-		for (const int b : bytes) _state->RAM[p++] = static_cast<uint8_t>(b);
+		for (const int b : bytes) s.RAM[p++] = static_cast<uint8_t>(b);
 	};
 
 	// NMI handler: RTI.
@@ -1826,7 +2077,7 @@ bool machine::load_sid(const uint8_t* data, const size_t size, const int song)
 		uint16_t p = SID_IRQ_HANDLER;
 		auto put = [&](std::initializer_list<int> b)
 		{
-			for (int v : b) _state->RAM[p++] = static_cast<uint8_t>(v);
+			for (int v : b) s.RAM[p++] = static_cast<uint8_t>(v);
 		};
 		if (play_address != 0)
 		{
@@ -1846,7 +2097,7 @@ bool machine::load_sid(const uint8_t* data, const size_t size, const int song)
 		uint16_t p = SID_IRQ_FULL;
 		auto put = [&](std::initializer_list<int> b)
 		{
-			for (int v : b) _state->RAM[p++] = static_cast<uint8_t>(v);
+			for (int v : b) s.RAM[p++] = static_cast<uint8_t>(v);
 		};
 		put({0x48, 0x8A, 0x48, 0x98, 0x48}); // PHA;TXA;PHA;TYA;PHA
 		if (play_address != 0)
@@ -1867,7 +2118,7 @@ bool machine::load_sid(const uint8_t* data, const size_t size, const int song)
 		uint16_t p = SID_DRIVER;
 		auto put = [&](std::initializer_list<int> b)
 		{
-			for (int v : b) _state->RAM[p++] = static_cast<uint8_t>(v);
+			for (int v : b) s.RAM[p++] = static_cast<uint8_t>(v);
 		};
 		put({0x78});                                           // SEI
 		put({0xA9, 0x00, 0x8D, 0x1A, 0xD0});                   // LDA #0; STA $D01A
@@ -1910,62 +2161,67 @@ bool machine::load_sid(const uint8_t* data, const size_t size, const int song)
 	              (SID_IRQ_HANDLER >> 8) & 0xFF, SID_NMI_HANDLER & 0xFF, (SID_NMI_HANDLER >> 8) & 0xFF});
 
 	// Memory configuration + CPU state to enter the driver.
-	_state->RAM[0x0001] = 0x35;
-	_state->update_memory_map();
-	_state->cpu.pc = SID_DRIVER;
-	_state->cpu.a = song0;
-	_state->cpu.x = 0;
-	_state->cpu.y = 0;
-	_state->cpu.sp = 0xFF;
-	_state->cpu.status = FLAG_CONSTANT | FLAG_INTERRUPT;
+	s.RAM[0x0001] = 0x35;
+	s.update_memory_map();
+	s.cpu.pc = SID_DRIVER;
+	s.cpu.a = song0;
+	s.cpu.x = 0;
+	s.cpu.y = 0;
+	s.cpu.sp = 0xFF;
+	s.cpu.status = FLAG_CONSTANT | FLAG_INTERRUPT;
 
 	// Front end: remember the tune so another sub-tune can be started, copy the
 	// header's metadata and put the screen somewhere the tune does not occupy.
-	sid_player_state& p = _state->sid_player;
+	sid_player_state& p = s.sid_player;
 	p.active = true;
-	p.file.assign(data, data + size);
-	std::memcpy(p.title, info.title, sizeof(p.title));
-	std::memcpy(p.author, info.author, sizeof(p.author));
-	std::memcpy(p.released, info.released, sizeof(p.released));
+	p.file.assign(file.begin(), file.end());
+	copy_text(p.title, info.title);
+	copy_text(p.author, info.author);
+	copy_text(p.released, info.released);
 	p.chip_8580 = info.chip_8580;
 	p.timed_by_cia = use_cia;
 	p.songs = info.songs;
 	p.song = song_number;
-	p.start_ticks = _state->clock_ticks;
-	p.clock_hz = is_ntsc ? sid_clock_ntsc : sid_clock_pal;
-	p.screen_base = sid_player_screen_base(actual_load, image.program_len);
-	sid_player_setup_video(*_state);
-	sid_player_paint(*_state);
+	p.start_ticks = s.clock_ticks;
+	p.clock_hz = is_ntsc ? ntsc_clock_hz : pal_clock_hz;
+	p.screen_base = sid_player_screen_base(actual_load, image.program.size());
+	sid_player_setup_video(s);
+	sid_player_paint(s);
 
 	set_audio_enabled(true);
-	return true;
+	return {};
 }
 
-bool machine::sid_player_active() const
+bool machine::sid_player_active() const noexcept
 {
-	return _state->sid_player.active;
-}
-int machine::sid_song_count() const
-{
-	return _state->sid_player.active ? _state->sid_player.songs : 0;
-}
-int machine::sid_song() const
-{
-	return _state->sid_player.active ? _state->sid_player.song : 0;
+	return _impl->state.sid_player.active;
 }
 
-bool machine::sid_select_song(const int song)
+int machine::sid_song_count() const noexcept
 {
-	const sid_player_state& p = _state->sid_player;
-	if (!p.active || song < 1 || song > p.songs) return false;
+	const auto& p = _impl->state.sid_player;
+	return p.active ? p.songs : 0;
+}
+
+int machine::sid_song() const noexcept
+{
+	const auto& p = _impl->state.sid_player;
+	return p.active ? p.song : 0;
+}
+
+result<> machine::sid_select_song(const int song)
+{
+	const sid_player_state& p = _impl->state.sid_player;
+	if (!p.active) return error::no_media;
+	if (song < 1 || song > p.songs) return error::out_of_range;
 	// load_sid resets the machine, which clears the player state, so work from a
 	// copy of the tune rather than from the member it is about to destroy.
 	const std::vector<uint8_t> file = p.file;
-	return load_sid(file.data(), file.size(), song);
+	return load_sid(file, song);
 }
 
 void machine::stop_sid()
 {
-	_state->reset(); // also clears the player state
+	_impl->state.reset(); // also clears the player state
 	set_audio_enabled(true);
 }

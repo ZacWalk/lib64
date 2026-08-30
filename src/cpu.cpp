@@ -6,8 +6,10 @@
 #include <stdint.h>
 
 #include "cpu.h"
-#include "machine.h"
+#include "machine_state.h"
 #include "opcodes.h"
+
+using namespace lib64;
 
 #define BASE_STACK 0x100
 
@@ -669,7 +671,7 @@ namespace
 	}
 } // namespace
 
-void nmi6502(machine_state* s)
+void lib64::nmi6502(machine_state* s)
 {
 	push16(s, s->cpu.pc);
 	// Hardware interrupts push status with BREAK cleared and CONSTANT set.
@@ -678,7 +680,7 @@ void nmi6502(machine_state* s)
 	s->cpu.pc = static_cast<uint16_t>(s->ram_read(0xFFFA)) | (static_cast<uint16_t>(s->ram_read(0xFFFB)) << 8);
 }
 
-void cpu_irq(machine_state* s)
+void lib64::cpu_irq(machine_state* s)
 {
 	push16(s, s->cpu.pc);
 	// A hardware IRQ pushes only PC and status with BREAK cleared and CONSTANT set.
@@ -919,7 +921,7 @@ namespace
 	}
 } // namespace
 
-void cpu_exec(machine_state* s, const int32_t tick_count)
+void lib64::cpu_exec(machine_state* s, const int32_t tick_count)
 {
 	uint16_t ea;
 
@@ -949,6 +951,8 @@ void cpu_exec(machine_state* s, const int32_t tick_count)
 		const auto opcode = s->ram_read(s->cpu.pc++);
 		s->cpu.status |= FLAG_CONSTANT;
 		s->penalty_addr = 0;
+		// An instruction reads or writes its operand in its last cycle.
+		s->bus_delay = ticktable[opcode] - 1;
 
 		switch (opcode)
 		{
@@ -1619,6 +1623,7 @@ void cpu_exec(machine_state* s, const int32_t tick_count)
 		}
 		}
 
+		s->bus_delay = 0;
 		s->clock_ticks += static_cast<int32_t>(ticktable[opcode]);
 		// 6502 read instructions with abs,X / abs,Y / (ind),Y addressing take one
 		// extra cycle when the effective address crosses a page boundary.
