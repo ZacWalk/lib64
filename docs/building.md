@@ -5,18 +5,14 @@ x64 and x86, and on Linux with GCC 13.
 
 ## Windows
 
-The vendored [dd](https://github.com/ZacWalk/dd) driver, run from PowerShell
-7.4+, finds Visual Studio and uses the CMake and Ninja that ship with it:
+`dd.ps1` finds Visual Studio and uses the CMake and Ninja that ship with it:
 
 ```powershell
-.\dd.ps1 build                  # both configurations
-.\dd.ps1 test --label lib64     # build both, then run the suites below
-.\dd.ps1 test --label headless  # the same gate, no visible UI, real console check counts
-.\dd.ps1 run                    # build Release, then wait for the app to exit
+.\dd.ps1 build             # both configurations
+.\dd.ps1 test -L lib64     # build both, then run the suites below
+.\dd.ps1 test -L headless  # the same gate, no visible UI, real console check counts
+.\dd.ps1 run               # build Release, then wait for the app to exit
 ```
-
-An unfiltered `.\dd.ps1 test` also starts the app to check that its window opens
-and closes.
 
 dd drives x64 only, so a 32-bit build enters the x86 MSVC environment itself:
 
@@ -35,7 +31,7 @@ targets are Windows-only, so the app is started from `bin/`.
 
 ```bash
 cmake --preset linux-release && cmake --build --preset linux-release
-ctest --preset linux-release     # or pwsh ./dd.ps1 test, for both configurations
+ctest --preset linux-release     # or ./dd test, for both configurations
 ./bin/app8bit64r                 # start the app
 ```
 
@@ -63,7 +59,7 @@ one.
 
 ## Tests
 
-`.\dd.ps1 test --label headless` (or `--label lib64`) runs, in both
+`.\dd.ps1 test -L headless` (or `-L lib64`) runs, in both
 configurations:
 
 - `lib64_tests`, the emulator suite (`test/emulator-tests.cpp`,
@@ -81,10 +77,10 @@ configurations:
   input, menus, media opening, worker, settings and audio paths that never shows
   or focuses a window. On Linux, ctest runs it on SDL's offscreen video driver,
   which needs no display.
-- `app8bit-agent`, libdesktop's smoke test of the app's agent session
-  ([its docs/agent.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/agent.md#tests)):
-  the handshake, the tools, controls and commands, a screenshot and the end of
-  the session, out of sight. It needs Python 3.9 or later.
+- `app8bit-agent` and `app8bit-mcp` ([docs/mcp.md](mcp.md),
+  [libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md#tests)):
+  the handshake, the generic and C64 tools, controls and commands, a screenshot
+  and the end of the session, out of sight. They need Python 3.9 or later.
 
 Presets show successful output too. After building,
 `ctest --preset debug -L headless -V --no-tests=error` reruns without rebuilding

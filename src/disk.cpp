@@ -223,7 +223,7 @@ namespace
 	{
 		if (file.size() <= 32 || std::memcmp(file.data(), "C64", 3) != 0) return false;
 		const std::string_view description(reinterpret_cast<const char*>(file.data()), 32);
-		return description.find("tape") != std::string_view::npos;
+		return description.contains("tape");
 	}
 
 	bool has_prefix(const std::span<const uint8_t> file, const std::string_view prefix)

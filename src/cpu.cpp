@@ -57,33 +57,34 @@ namespace
 	uint16_t imm(machine_state* s)
 	{
 		// immediate
+		if (s->debugger) s->debugger->imm_addr = s->cpu.pc;
 		return s->cpu.pc++;
 	}
 
 	uint16_t zp(machine_state* s)
 	{
 		// zero-page
-		return s->ram_read(s->cpu.pc++);
+		return s->ram_read_fetch(s->cpu.pc++);
 	}
 
 	uint16_t zpx(machine_state* s)
 	{
 		// zero-page,s->cpu.x
 		// zero-page wraparound
-		return (static_cast<uint16_t>(s->ram_read(s->cpu.pc++)) + static_cast<uint16_t>(s->cpu.x)) & 0xFF;
+		return (static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc++)) + static_cast<uint16_t>(s->cpu.x)) & 0xFF;
 	}
 
 	uint16_t zpy(machine_state* s)
 	{
 		// zero-page,s->cpu.y
 		// zero-page wraparound
-		return (static_cast<uint16_t>(s->ram_read(s->cpu.pc++)) + static_cast<uint16_t>(s->cpu.y)) & 0xFF;
+		return (static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc++)) + static_cast<uint16_t>(s->cpu.y)) & 0xFF;
 	}
 
 	uint16_t rel(machine_state* s)
 	{
 		// relative for branch ops (8-bit immediate value, sign-extended)
-		auto reladdr = static_cast<uint16_t>(s->ram_read(s->cpu.pc++));
+		auto reladdr = static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc++));
 		if (reladdr & 0x80) reladdr |= 0xFF00;
 		return reladdr;
 	}
@@ -91,7 +92,7 @@ namespace
 	uint16_t abso(machine_state* s)
 	{
 		// absolute
-		const auto ea = static_cast<uint16_t>(s->ram_read(s->cpu.pc) | (s->ram_read(s->cpu.pc + 1) << 8));
+		const auto ea = static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc) | (s->ram_read_fetch(s->cpu.pc + 1) << 8));
 		s->cpu.pc += 2;
 		return ea;
 	}
@@ -99,8 +100,8 @@ namespace
 	uint16_t absx(machine_state* s)
 	{
 		// absolute,s->cpu.x
-		const auto base = static_cast<uint16_t>(s->ram_read(s->cpu.pc)) |
-		                  (static_cast<uint16_t>(s->ram_read(s->cpu.pc + 1)) << 8);
+		const auto base = static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc)) |
+		                  (static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc + 1)) << 8);
 		const auto ea = static_cast<uint16_t>(base + s->cpu.x);
 		if ((ea & 0xFF00) != (base & 0xFF00)) s->penalty_addr = 1; // page crossed
 		s->cpu.pc += 2;
@@ -110,8 +111,8 @@ namespace
 	uint16_t absy(machine_state* s)
 	{
 		// absolute,s->cpu.y
-		const auto base = static_cast<uint16_t>(s->ram_read(s->cpu.pc)) |
-		                  (static_cast<uint16_t>(s->ram_read(s->cpu.pc + 1)) << 8);
+		const auto base = static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc)) |
+		                  (static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc + 1)) << 8);
 		const auto ea = static_cast<uint16_t>(base + s->cpu.y);
 		if ((ea & 0xFF00) != (base & 0xFF00)) s->penalty_addr = 1; // page crossed
 		s->cpu.pc += 2;
@@ -121,7 +122,8 @@ namespace
 	uint16_t ind(machine_state* s)
 	{
 		// indirect
-		const auto eahelp = static_cast<uint16_t>(s->ram_read(s->cpu.pc) | (s->ram_read(s->cpu.pc + 1) << 8));
+		const auto eahelp = static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc) |
+		                                          (s->ram_read_fetch(s->cpu.pc + 1) << 8));
 		const auto eahelp2 = static_cast<uint16_t>(
 			(eahelp & 0xFF00) | ((eahelp + 1) & 0x00FF)); // replicate 6502 page-boundary wraparound bug
 		const auto ea = static_cast<uint16_t>(s->ram_read(eahelp) | (s->ram_read(eahelp2) << 8));
@@ -133,7 +135,7 @@ namespace
 	{
 		// (indirect,s->cpu.x)
 		const auto eahelp = static_cast<uint16_t>(
-			(static_cast<uint16_t>(s->ram_read(s->cpu.pc++)) + static_cast<uint16_t>(s->cpu.x)) & 0xFF);
+			(static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc++)) + static_cast<uint16_t>(s->cpu.x)) & 0xFF);
 		// zero-page wraparound for table pointer
 		const auto ea = static_cast<uint16_t>(s->ram_read(eahelp & 0x00FF) | (s->ram_read((eahelp + 1) & 0x00FF) << 8));
 		return ea;
@@ -143,7 +145,7 @@ namespace
 	{
 		// (indirect),s->cpu.y
 
-		const auto ea1 = static_cast<uint16_t>(s->ram_read(s->cpu.pc++));
+		const auto ea1 = static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc++));
 		const auto ea2 = static_cast<uint16_t>((ea1 & 0xFF00) | ((ea1 + 1) & 0x00FF)); // zero-page wraparound
 		const auto base = static_cast<uint16_t>(s->ram_read(ea1)) | (static_cast<uint16_t>(s->ram_read(ea2)) << 8);
 		const auto ea = static_cast<uint16_t>(base + s->cpu.y);
@@ -884,28 +886,35 @@ namespace
 
 	uint16_t abs_base(machine_state* s)
 	{
-		const auto base = static_cast<uint16_t>(s->ram_read(s->cpu.pc) | (s->ram_read(s->cpu.pc + 1) << 8));
+		const auto base = static_cast<uint16_t>(s->ram_read_fetch(s->cpu.pc) | (s->ram_read_fetch(s->cpu.pc + 1) << 8));
 		s->cpu.pc += 2;
 		return base;
 	}
 
 	uint16_t indy_base(machine_state* s)
 	{
-		const uint8_t zp_addr = s->ram_read(s->cpu.pc++);
+		const uint8_t zp_addr = s->ram_read_fetch(s->cpu.pc++);
 		return static_cast<uint16_t>(s->ram_read(zp_addr) | (s->ram_read(static_cast<uint8_t>(zp_addr + 1)) << 8));
 	}
+
+	enum class interrupt_kind
+	{
+		none,
+		irq,
+		nmi,
+	};
 
 	// Service a pending interrupt at an instruction boundary, mirroring the 6510's
 	// behaviour: NMI is edge-triggered and always taken; IRQ is level-triggered and
 	// taken only while the interrupt-disable flag is clear. Either takes 7 cycles.
-	static bool cpu_service_interrupts(machine_state* s)
+	static interrupt_kind cpu_service_interrupts(machine_state* s)
 	{
 		if (s->nmi_pending)
 		{
 			s->nmi_pending = false;
 			nmi6502(s);
 			s->clock_ticks += 7;
-			return true;
+			return interrupt_kind::nmi;
 		}
 
 		if (s->irq_pending && (s->cpu.status & FLAG_INTERRUPT) == 0)
@@ -914,697 +923,857 @@ namespace
 			s->update_irq_line();
 			cpu_irq(s);
 			s->clock_ticks += 7;
-			return true;
+			return interrupt_kind::irq;
 		}
 
+		return interrupt_kind::none;
+	}
+
+	// Checks whether a breakpoint at pc triggers; returns its id (0 if none/ignored).
+	int check_breakpoint(debug_controller* dbg, const uint16_t pc)
+	{
+		if (!dbg || !dbg->has_breakpoints) return 0;
+		if ((dbg->bp_bits[pc >> 3] & (1u << (pc & 7))) == 0) return 0;
+
+		for (auto it = dbg->breakpoints.begin(); it != dbg->breakpoints.end(); ++it)
+		{
+			if (!it->enabled || it->address != pc) continue;
+			++it->hits;
+			if (it->ignore_count > 0)
+			{
+				--it->ignore_count;
+				return 0;
+			}
+			const int id = it->id;
+			if (it->temporary)
+			{
+				dbg->breakpoints.erase(it);
+				dbg->rebuild_masks();
+			}
+			return id;
+		}
+		return 0;
+	}
+
+	bool raster_crossed(const int32_t prev, const int32_t cur, const int32_t target)
+	{
+		if (cur == target) return true;
+		if (cur > prev) return target > prev && target < cur;
+		if (cur < prev) return target > prev || target < cur;
 		return false;
 	}
-} // namespace
 
-void lib64::cpu_exec(machine_state* s, const int32_t tick_count)
-{
-	uint16_t ea;
-
-	int64_t clock_limit = s->clock_ticks + tick_count;
-
-	while (clock_limit > s->clock_ticks)
+	template <bool Debug> debug_event cpu_exec_impl(machine_state* s, const cpu_run_options& opts)
 	{
-		const int64_t cycles_before = s->clock_ticks;
+		uint16_t ea;
+		const bool has_cycle_limit = !Debug || opts.max_cycles > 0;
+		const int64_t clock_limit = s->clock_ticks + opts.max_cycles;
+		int64_t instructions_run = 0;
+		int depth = opts.initial_depth;
+		bool saw_call = !opts.wait_for_call;
+		bool left_target_raster = opts.target_raster < 0 || s->vic.raster_line != opts.target_raster;
+		debug_controller* const dbg = Debug ? s->debugger : nullptr;
 
-		if (cpu_service_interrupts(s))
+		while (true)
 		{
-			s->step_hardware(static_cast<int32_t>(s->clock_ticks - cycles_before));
-			continue;
-		}
+			if (has_cycle_limit && s->clock_ticks >= clock_limit)
+			{
+				if constexpr (Debug)
+				{
+					if (opts.stop_depth >= 0 || opts.target_raster >= 0)
+					{
+						return {stop_reason::cycle_limit,
+						        0,
+						        s->cpu.pc,
+						        0,
+						        0,
+						        0,
+						        false,
+						        static_cast<uint16_t>(s->vic.raster_line),
+						        s->clock_ticks};
+					}
+				}
+				break;
+			}
+			if constexpr (Debug)
+			{
+				if (opts.max_instructions > 0 && instructions_run >= opts.max_instructions) break;
+			}
 
-		// $F4A5 is where the LOAD vector at $0330 points by default. Servicing it
-		// from the mounted disk image is what lets a program load further files;
-		// a program that revectors $0330 to its own loader is not intercepted.
-		if (s->cpu.pc == KERNAL_LOAD_TRAP && !s->disk.empty() && !s->raw_ram && s->read_map[0xF4] == 2 &&
-		    s->kernal_load())
-			continue;
+			const int64_t cycles_before = s->clock_ticks;
+			const int32_t raster_before = s->vic.raster_line;
 
-		if (s->cpu.pc == KERNAL_EDITOR_WAIT && (!s->typing.empty() || !s->pending_prg.empty()) && !s->raw_ram &&
-		    s->read_map[0xE5] == 2)
-			s->editor_waiting();
+			if (const auto intr = cpu_service_interrupts(s); intr != interrupt_kind::none)
+			{
+				if constexpr (Debug)
+				{
+					++depth;
+					if (dbg && dbg->profiling)
+					{
+						if (intr == interrupt_kind::irq)
+						{
+							if (dbg->irq_depth == 0) dbg->irq_start_cycles = cycles_before;
+							++dbg->irq_depth;
+							++dbg->profile.irq_count;
+						}
+						else
+						{
+							++dbg->profile.nmi_count;
+						}
+					}
+				}
+				s->step_hardware(static_cast<int32_t>(s->clock_ticks - cycles_before));
+				if constexpr (Debug)
+				{
+					if (dbg && dbg->profiling)
+						dbg->profile.total_cycles += static_cast<uint64_t>(s->clock_ticks - cycles_before);
+				}
+				continue;
+			}
 
-		const auto opcode = s->ram_read(s->cpu.pc++);
-		s->cpu.status |= FLAG_CONSTANT;
-		s->penalty_addr = 0;
-		// An instruction reads or writes its operand in its last cycle.
-		s->bus_delay = ticktable[opcode] - 1;
+			// $F4A5 is where the LOAD vector at $0330 points by default. Servicing it
+			// from the mounted disk image is what lets a program load further files;
+			// a program that revectors $0330 to its own loader is not intercepted.
+			if (s->cpu.pc == KERNAL_LOAD_TRAP && !s->disk.empty() && !s->raw_ram && s->read_map[0xF4] == 2 &&
+			    s->kernal_load())
+				continue;
 
-		switch (opcode)
-		{
-		case 0x0:
-			imp(s);
-			brk(s);
-			break;
-		case 0x1:
-			ea = indx(s);
-			put_a(s, ora(s, get_ea(s, ea)));
-			break;
-		case 0x5:
-			ea = zp(s);
-			put_a(s, ora(s, get_ea(s, ea)));
-			break;
-		case 0x6:
-			ea = zp(s);
-			rmw(s, ea, asl);
-			break;
-		case 0x8:
-			imp(s);
-			php(s);
-			break;
-		case 0x9:
-			ea = imm(s);
-			put_a(s, ora(s, get_ea(s, ea)));
-			break;
-		case 0xA: put_a(s, asl(s, get_a(s))); break;
-		case 0xD:
-			ea = abso(s);
-			put_a(s, ora(s, get_ea(s, ea)));
-			break;
-		case 0xE:
-			ea = abso(s);
-			rmw(s, ea, asl);
-			break;
-		case 0x10: bpl(s, rel(s)); break;
-		case 0x11:
-			ea = indy(s);
-			put_a(s, ora(s, get_ea(s, ea)));
-			break;
-		case 0x15:
-			ea = zpx(s);
-			put_a(s, ora(s, get_ea(s, ea)));
-			break;
-		case 0x16:
-			ea = zpx(s);
-			rmw(s, ea, asl);
-			break;
-		case 0x18:
-			imp(s);
-			clc(s);
-			break;
-		case 0x19:
-			ea = absy(s);
-			put_a(s, ora(s, get_ea(s, ea)));
-			break;
-		case 0x1D:
-			ea = absx(s);
-			put_a(s, ora(s, get_ea(s, ea)));
-			break;
-		case 0x1E:
-			ea = absx(s);
-			rmw(s, ea, asl);
-			break;
-		case 0x20:
-			ea = abso(s);
-			jsr(s, ea);
-			break;
-		case 0x21:
-			ea = indx(s);
-			put_a(s, op_and(s, get_ea(s, ea)));
-			break;
-		case 0x24:
-			ea = zp(s);
-			op_bit(s, get_ea(s, ea));
-			break;
-		case 0x25:
-			ea = zp(s);
-			put_a(s, op_and(s, get_ea(s, ea)));
-			break;
-		case 0x26:
-			ea = zp(s);
-			rmw(s, ea, rol);
-			break;
-		case 0x28:
-			imp(s);
-			plp(s);
-			break;
-		case 0x29:
-			ea = imm(s);
-			put_a(s, op_and(s, get_ea(s, ea)));
-			break;
-		case 0x2A: put_a(s, rol(s, get_a(s))); break;
-		case 0x2C:
-			ea = abso(s);
-			op_bit(s, get_ea(s, ea));
-			break;
-		case 0x2D:
-			ea = abso(s);
-			put_a(s, op_and(s, get_ea(s, ea)));
-			break;
-		case 0x2E:
-			ea = abso(s);
-			rmw(s, ea, rol);
-			break;
-		case 0x30: bmi(s, rel(s)); break;
-		case 0x31:
-			ea = indy(s);
-			put_a(s, op_and(s, get_ea(s, ea)));
-			break;
-		case 0x35:
-			ea = zpx(s);
-			put_a(s, op_and(s, get_ea(s, ea)));
-			break;
-		case 0x36:
-			ea = zpx(s);
-			rmw(s, ea, rol);
-			break;
-		case 0x38:
-			imp(s);
-			sec(s);
-			break;
-		case 0x39:
-			ea = absy(s);
-			put_a(s, op_and(s, get_ea(s, ea)));
-			break;
-		case 0x3D:
-			ea = absx(s);
-			put_a(s, op_and(s, get_ea(s, ea)));
-			break;
-		case 0x3E:
-			ea = absx(s);
-			rmw(s, ea, rol);
-			break;
-		case 0x40:
-			imp(s);
-			rti(s);
-			break;
-		case 0x41:
-			ea = indx(s);
-			put_a(s, eor(s, get_ea(s, ea)));
-			break;
-		case 0x45:
-			ea = zp(s);
-			put_a(s, eor(s, get_ea(s, ea)));
-			break;
-		case 0x46:
-			ea = zp(s);
-			rmw(s, ea, lsr);
-			break;
-		case 0x48:
-			imp(s);
-			pha(s);
-			break;
-		case 0x49:
-			ea = imm(s);
-			put_a(s, eor(s, get_ea(s, ea)));
-			break;
-		case 0x4A: put_a(s, lsr(s, get_a(s))); break;
-		case 0x4C:
-			ea = abso(s);
-			jmp(s, ea);
-			break;
-		case 0x4D:
-			ea = abso(s);
-			put_a(s, eor(s, get_ea(s, ea)));
-			break;
-		case 0x4E:
-			ea = abso(s);
-			rmw(s, ea, lsr);
-			break;
-		case 0x50: bvc(s, rel(s)); break;
-		case 0x51:
-			ea = indy(s);
-			put_a(s, eor(s, get_ea(s, ea)));
-			break;
-		case 0x55:
-			ea = zpx(s);
-			put_a(s, eor(s, get_ea(s, ea)));
-			break;
-		case 0x56:
-			ea = zpx(s);
-			rmw(s, ea, lsr);
-			break;
-		case 0x58:
-			imp(s);
-			cli(s);
-			break;
-		case 0x59:
-			ea = absy(s);
-			put_a(s, eor(s, get_ea(s, ea)));
-			break;
-		case 0x5D:
-			ea = absx(s);
-			put_a(s, eor(s, get_ea(s, ea)));
-			break;
-		case 0x5E:
-			ea = absx(s);
-			rmw(s, ea, lsr);
-			break;
-		case 0x60:
-			imp(s);
-			rts(s);
-			break;
-		case 0x61:
-			ea = indx(s);
-			put_a(s, adc(s, get_ea(s, ea)));
-			break;
-		case 0x65:
-			ea = zp(s);
-			put_a(s, adc(s, get_ea(s, ea)));
-			break;
-		case 0x66:
-			ea = zp(s);
-			rmw(s, ea, ror);
-			break;
-		case 0x68:
-			imp(s);
-			pla(s);
-			break;
-		case 0x69:
-			ea = imm(s);
-			put_a(s, adc(s, get_ea(s, ea)));
-			break;
-		case 0x6A: put_a(s, ror(s, get_a(s))); break;
-		case 0x6C:
-			ea = ind(s);
-			jmp(s, ea);
-			break;
-		case 0x6D:
-			ea = abso(s);
-			put_a(s, adc(s, get_ea(s, ea)));
-			break;
-		case 0x6E:
-			ea = abso(s);
-			rmw(s, ea, ror);
-			break;
-		case 0x70: bvs(s, rel(s)); break;
-		case 0x71:
-			ea = indy(s);
-			put_a(s, adc(s, get_ea(s, ea)));
-			break;
-		case 0x75:
-			ea = zpx(s);
-			put_a(s, adc(s, get_ea(s, ea)));
-			break;
-		case 0x76:
-			ea = zpx(s);
-			rmw(s, ea, ror);
-			break;
-		case 0x78:
-			imp(s);
-			sei(s);
-			break;
-		case 0x79:
-			ea = absy(s);
-			put_a(s, adc(s, get_ea(s, ea)));
-			break;
-		case 0x7D:
-			ea = absx(s);
-			put_a(s, adc(s, get_ea(s, ea)));
-			break;
-		case 0x7E:
-			ea = absx(s);
-			rmw(s, ea, ror);
-			break;
-		case 0x81:
-			ea = indx(s);
-			put_ea(s, s->cpu.a, ea); // sta
-			break;
-		case 0x84:
-			ea = zp(s);
-			put_ea(s, s->cpu.y, ea); // sty
-			break;
-		case 0x85:
-			ea = zp(s);
-			put_ea(s, s->cpu.a, ea); // sta
-			break;
-		case 0x86:
-			ea = zp(s);
-			put_ea(s, s->cpu.x, ea); // stx
-			break;
-		case 0x88:
-			imp(s);
-			dey(s);
-			break;
-		case 0x8A:
-			imp(s);
-			txa(s);
-			break;
-		case 0x8C:
-			ea = abso(s);
-			put_ea(s, s->cpu.y, ea); // sty
-			break;
-		case 0x8D:
-			ea = abso(s);
-			put_ea(s, s->cpu.a, ea); // sta
-			break;
-		case 0x8E:
-			ea = abso(s);
-			put_ea(s, s->cpu.x, ea); // stx
-			break;
-		case 0x90: bcc(s, rel(s)); break;
-		case 0x91:
-			ea = indy(s);
-			put_ea(s, s->cpu.a, ea); // sta
-			break;
-		case 0x94:
-			ea = zpx(s);
-			put_ea(s, s->cpu.y, ea); // sty
-			break;
-		case 0x95:
-			ea = zpx(s);
-			put_ea(s, s->cpu.a, ea); // sta
-			break;
-		case 0x96:
-			ea = zpy(s);
-			put_ea(s, s->cpu.x, ea); // stx
-			break;
-		case 0x98:
-			imp(s);
-			tya(s);
-			break;
-		case 0x99:
-			ea = absy(s);
-			put_ea(s, s->cpu.a, ea); // sta
-			break;
-		case 0x9A:
-			imp(s);
-			txs(s);
-			break;
-		case 0x9D:
-			ea = absx(s);
-			put_ea(s, s->cpu.a, ea); // sta
-			break;
-		case 0xA0:
-			ea = imm(s);
-			ldy(s, get_ea(s, ea));
-			break;
-		case 0xA1:
-			ea = indx(s);
-			lda(s, get_ea(s, ea));
-			break;
-		case 0xA2:
-			ea = imm(s);
-			ldx(s, get_ea(s, ea));
-			break;
-		case 0xA4:
-			ea = zp(s);
-			ldy(s, get_ea(s, ea));
-			break;
-		case 0xA5:
-			ea = zp(s);
-			lda(s, get_ea(s, ea));
-			break;
-		case 0xA6:
-			ea = zp(s);
-			ldx(s, get_ea(s, ea));
-			break;
-		case 0xA8:
-			imp(s);
-			tay(s);
-			break;
-		case 0xA9:
-			ea = imm(s);
-			lda(s, get_ea(s, ea));
-			break;
-		case 0xAA:
-			imp(s);
-			tax(s);
-			break;
-		case 0xAC:
-			ea = abso(s);
-			ldy(s, get_ea(s, ea));
-			break;
-		case 0xAD:
-			ea = abso(s);
-			lda(s, get_ea(s, ea));
-			break;
-		case 0xAE:
-			ea = abso(s);
-			ldx(s, get_ea(s, ea));
-			break;
-		case 0xB0: bcs(s, rel(s)); break;
-		case 0xB1:
-			ea = indy(s);
-			lda(s, get_ea(s, ea));
-			break;
-		case 0xB4:
-			ea = zpx(s);
-			ldy(s, get_ea(s, ea));
-			break;
-		case 0xB5:
-			ea = zpx(s);
-			lda(s, get_ea(s, ea));
-			break;
-		case 0xB6:
-			ea = zpy(s);
-			ldx(s, get_ea(s, ea));
-			break;
-		case 0xB8:
-			imp(s);
-			clv(s);
-			break;
-		case 0xB9:
-			ea = absy(s);
-			lda(s, get_ea(s, ea));
-			break;
-		case 0xBA:
-			imp(s);
-			tsx(s);
-			break;
-		case 0xBC:
-			ea = absx(s);
-			ldy(s, get_ea(s, ea));
-			break;
-		case 0xBD:
-			ea = absx(s);
-			lda(s, get_ea(s, ea));
-			break;
-		case 0xBE:
-			ea = absy(s);
-			ldx(s, get_ea(s, ea));
-			break;
-		case 0xC0:
-			ea = imm(s);
-			cpy(s, get_ea(s, ea));
-			break;
-		case 0xC1:
-			ea = indx(s);
-			cmp(s, get_ea(s, ea));
-			break;
-		case 0xC4:
-			ea = zp(s);
-			cpy(s, get_ea(s, ea));
-			break;
-		case 0xC5:
-			ea = zp(s);
-			cmp(s, get_ea(s, ea));
-			break;
-		case 0xC6:
-			ea = zp(s);
-			rmw(s, ea, dec);
-			break;
-		case 0xC8:
-			imp(s);
-			iny(s);
-			break;
-		case 0xC9:
-			ea = imm(s);
-			cmp(s, get_ea(s, ea));
-			break;
-		case 0xCA:
-			imp(s);
-			dex(s);
-			break;
-		case 0xCC:
-			ea = abso(s);
-			cpy(s, get_ea(s, ea));
-			break;
-		case 0xCD:
-			ea = abso(s);
-			cmp(s, get_ea(s, ea));
-			break;
-		case 0xCE:
-			ea = abso(s);
-			rmw(s, ea, dec);
-			break;
-		case 0xD0: bne(s, rel(s)); break;
-		case 0xD1:
-			ea = indy(s);
-			cmp(s, get_ea(s, ea));
-			break;
-		case 0xD5:
-			ea = zpx(s);
-			cmp(s, get_ea(s, ea));
-			break;
-		case 0xD6:
-			ea = zpx(s);
-			rmw(s, ea, dec);
-			break;
-		case 0xD8:
-			imp(s);
-			cld(s);
-			break;
-		case 0xD9:
-			ea = absy(s);
-			cmp(s, get_ea(s, ea));
-			break;
-		case 0xDD:
-			ea = absx(s);
-			cmp(s, get_ea(s, ea));
-			break;
-		case 0xDE:
-			ea = absx(s);
-			rmw(s, ea, dec);
-			break;
-		case 0xE0:
-			ea = imm(s);
-			cpx(s, get_ea(s, ea));
-			break;
-		case 0xE1:
-			ea = indx(s);
-			put_a(s, sbc(s, get_ea(s, ea)));
-			break;
-		case 0xE4:
-			ea = zp(s);
-			cpx(s, get_ea(s, ea));
-			break;
-		case 0xE5:
-			ea = zp(s);
-			put_a(s, sbc(s, get_ea(s, ea)));
-			break;
-		case 0xE6:
-			ea = zp(s);
-			rmw(s, ea, inc);
-			break;
-		case 0xE8:
-			imp(s);
-			inx(s);
-			break;
-		case 0xE9:
-			ea = imm(s);
-			put_a(s, sbc(s, get_ea(s, ea)));
-			break;
-		case 0xEB:
-			ea = imm(s);
-			put_a(s, sbc(s, get_ea(s, ea)));
-			break;
-		case 0xEC:
-			ea = abso(s);
-			cpx(s, get_ea(s, ea));
-			break;
-		case 0xED:
-			ea = abso(s);
-			put_a(s, sbc(s, get_ea(s, ea)));
-			break;
-		case 0xEE:
-			ea = abso(s);
-			rmw(s, ea, inc);
-			break;
-		case 0xF0: beq(s, rel(s)); break;
-		case 0xF1:
-			ea = indy(s);
-			put_a(s, sbc(s, get_ea(s, ea)));
-			break;
-		case 0xF5:
-			ea = zpx(s);
-			put_a(s, sbc(s, get_ea(s, ea)));
-			break;
-		case 0xF6:
-			ea = zpx(s);
-			rmw(s, ea, inc);
-			break;
-		case 0xF8:
-			imp(s);
-			sed(s);
-			break;
-		case 0xF9:
-			ea = absy(s);
-			put_a(s, sbc(s, get_ea(s, ea)));
-			break;
-		case 0xFD:
-			ea = absx(s);
-			put_a(s, sbc(s, get_ea(s, ea)));
-			break;
-		case 0xFE:
-			ea = absx(s);
-			rmw(s, ea, inc);
-			break;
+			if (s->cpu.pc == KERNAL_EDITOR_WAIT && (!s->typing.empty() || !s->pending_prg.empty()) && !s->raw_ram &&
+			    s->read_map[0xE5] == 2)
+				s->editor_waiting();
 
-		// --- Undocumented opcodes -------------------------------------------
-		case 0x03: slo(s, indx(s)); break;
-		case 0x07: slo(s, zp(s)); break;
-		case 0x0F: slo(s, abso(s)); break;
-		case 0x13: slo(s, indy(s)); break;
-		case 0x17: slo(s, zpx(s)); break;
-		case 0x1B: slo(s, absy(s)); break;
-		case 0x1F: slo(s, absx(s)); break;
+			const uint16_t instr_pc = s->cpu.pc;
 
-		case 0x23: rla(s, indx(s)); break;
-		case 0x27: rla(s, zp(s)); break;
-		case 0x2F: rla(s, abso(s)); break;
-		case 0x33: rla(s, indy(s)); break;
-		case 0x37: rla(s, zpx(s)); break;
-		case 0x3B: rla(s, absy(s)); break;
-		case 0x3F: rla(s, absx(s)); break;
+			if constexpr (Debug)
+			{
+				const bool check_traps_now = opts.stop_on_traps && !(opts.skip_first_bp && instructions_run == 0);
+				if (dbg && check_traps_now)
+				{
+					if (const int bp_id = check_breakpoint(dbg, instr_pc); bp_id != 0)
+					{
+						return {stop_reason::breakpoint,
+						        bp_id,
+						        instr_pc,
+						        0,
+						        0,
+						        0,
+						        false,
+						        static_cast<uint16_t>(s->vic.raster_line),
+						        s->clock_ticks};
+					}
+					if (dbg->break_on_brk && s->ram_read_fetch(instr_pc) == 0x00)
+					{
+						return {
+							stop_reason::brk, 0, instr_pc, 0, 0, 0, false, static_cast<uint16_t>(s->vic.raster_line),
+							s->clock_ticks};
+					}
+				}
+				if (dbg)
+				{
+					dbg->current_pc = instr_pc;
+					dbg->imm_addr = -1;
+					dbg->wp_triggered = false;
+					if (dbg->trace_enabled) dbg->record_trace(s, instr_pc);
+					if (dbg->profiling && dbg->profile.span.active)
+					{
+						auto& sp = dbg->profile.span;
+						if (sp.start_pc == sp.end_pc)
+						{
+							if (instr_pc == sp.start_pc)
+							{
+								if (dbg->span_running)
+								{
+									const auto dur = static_cast<uint64_t>(cycles_before - dbg->span_start_cycles);
+									if (sp.count == 0 || dur < sp.min_cycles) sp.min_cycles = dur;
+									if (dur > sp.max_cycles) sp.max_cycles = dur;
+									sp.total_cycles += dur;
+									++sp.count;
+									if (dur > static_cast<uint64_t>(pal_cycles_per_frame)) ++sp.over_budget;
+								}
+								dbg->span_running = true;
+								dbg->span_start_cycles = cycles_before;
+							}
+						}
+						else
+						{
+							if (!dbg->span_running && instr_pc == sp.start_pc)
+							{
+								dbg->span_running = true;
+								dbg->span_start_cycles = cycles_before;
+							}
+							else if (dbg->span_running && instr_pc == sp.end_pc)
+							{
+								const auto dur = static_cast<uint64_t>(cycles_before - dbg->span_start_cycles);
+								if (sp.count == 0 || dur < sp.min_cycles) sp.min_cycles = dur;
+								if (dur > sp.max_cycles) sp.max_cycles = dur;
+								sp.total_cycles += dur;
+								++sp.count;
+								if (dur > static_cast<uint64_t>(pal_cycles_per_frame)) ++sp.over_budget;
+								dbg->span_running = false;
+							}
+						}
+					}
+				}
+			}
 
-		case 0x43: sre(s, indx(s)); break;
-		case 0x47: sre(s, zp(s)); break;
-		case 0x4F: sre(s, abso(s)); break;
-		case 0x53: sre(s, indy(s)); break;
-		case 0x57: sre(s, zpx(s)); break;
-		case 0x5B: sre(s, absy(s)); break;
-		case 0x5F: sre(s, absx(s)); break;
+			const auto opcode = s->ram_read_fetch(s->cpu.pc++);
+			s->cpu.status |= FLAG_CONSTANT;
+			s->penalty_addr = 0;
+			// An instruction reads or writes its operand in its last cycle.
+			s->bus_delay = ticktable[opcode] - 1;
+			bool jammed = false;
 
-		case 0x63: rra(s, indx(s)); break;
-		case 0x67: rra(s, zp(s)); break;
-		case 0x6F: rra(s, abso(s)); break;
-		case 0x73: rra(s, indy(s)); break;
-		case 0x77: rra(s, zpx(s)); break;
-		case 0x7B: rra(s, absy(s)); break;
-		case 0x7F: rra(s, absx(s)); break;
+			switch (opcode)
+			{
+			case 0x0:
+				imp(s);
+				brk(s);
+				break;
+			case 0x1:
+				ea = indx(s);
+				put_a(s, ora(s, get_ea(s, ea)));
+				break;
+			case 0x5:
+				ea = zp(s);
+				put_a(s, ora(s, get_ea(s, ea)));
+				break;
+			case 0x6:
+				ea = zp(s);
+				rmw(s, ea, asl);
+				break;
+			case 0x8:
+				imp(s);
+				php(s);
+				break;
+			case 0x9:
+				ea = imm(s);
+				put_a(s, ora(s, get_ea(s, ea)));
+				break;
+			case 0xA: put_a(s, asl(s, get_a(s))); break;
+			case 0xD:
+				ea = abso(s);
+				put_a(s, ora(s, get_ea(s, ea)));
+				break;
+			case 0xE:
+				ea = abso(s);
+				rmw(s, ea, asl);
+				break;
+			case 0x10: bpl(s, rel(s)); break;
+			case 0x11:
+				ea = indy(s);
+				put_a(s, ora(s, get_ea(s, ea)));
+				break;
+			case 0x15:
+				ea = zpx(s);
+				put_a(s, ora(s, get_ea(s, ea)));
+				break;
+			case 0x16:
+				ea = zpx(s);
+				rmw(s, ea, asl);
+				break;
+			case 0x18:
+				imp(s);
+				clc(s);
+				break;
+			case 0x19:
+				ea = absy(s);
+				put_a(s, ora(s, get_ea(s, ea)));
+				break;
+			case 0x1D:
+				ea = absx(s);
+				put_a(s, ora(s, get_ea(s, ea)));
+				break;
+			case 0x1E:
+				ea = absx(s);
+				rmw(s, ea, asl);
+				break;
+			case 0x20:
+				ea = abso(s);
+				jsr(s, ea);
+				break;
+			case 0x21:
+				ea = indx(s);
+				put_a(s, op_and(s, get_ea(s, ea)));
+				break;
+			case 0x24:
+				ea = zp(s);
+				op_bit(s, get_ea(s, ea));
+				break;
+			case 0x25:
+				ea = zp(s);
+				put_a(s, op_and(s, get_ea(s, ea)));
+				break;
+			case 0x26:
+				ea = zp(s);
+				rmw(s, ea, rol);
+				break;
+			case 0x28:
+				imp(s);
+				plp(s);
+				break;
+			case 0x29:
+				ea = imm(s);
+				put_a(s, op_and(s, get_ea(s, ea)));
+				break;
+			case 0x2A: put_a(s, rol(s, get_a(s))); break;
+			case 0x2C:
+				ea = abso(s);
+				op_bit(s, get_ea(s, ea));
+				break;
+			case 0x2D:
+				ea = abso(s);
+				put_a(s, op_and(s, get_ea(s, ea)));
+				break;
+			case 0x2E:
+				ea = abso(s);
+				rmw(s, ea, rol);
+				break;
+			case 0x30: bmi(s, rel(s)); break;
+			case 0x31:
+				ea = indy(s);
+				put_a(s, op_and(s, get_ea(s, ea)));
+				break;
+			case 0x35:
+				ea = zpx(s);
+				put_a(s, op_and(s, get_ea(s, ea)));
+				break;
+			case 0x36:
+				ea = zpx(s);
+				rmw(s, ea, rol);
+				break;
+			case 0x38:
+				imp(s);
+				sec(s);
+				break;
+			case 0x39:
+				ea = absy(s);
+				put_a(s, op_and(s, get_ea(s, ea)));
+				break;
+			case 0x3D:
+				ea = absx(s);
+				put_a(s, op_and(s, get_ea(s, ea)));
+				break;
+			case 0x3E:
+				ea = absx(s);
+				rmw(s, ea, rol);
+				break;
+			case 0x40:
+				imp(s);
+				rti(s);
+				break;
+			case 0x41:
+				ea = indx(s);
+				put_a(s, eor(s, get_ea(s, ea)));
+				break;
+			case 0x45:
+				ea = zp(s);
+				put_a(s, eor(s, get_ea(s, ea)));
+				break;
+			case 0x46:
+				ea = zp(s);
+				rmw(s, ea, lsr);
+				break;
+			case 0x48:
+				imp(s);
+				pha(s);
+				break;
+			case 0x49:
+				ea = imm(s);
+				put_a(s, eor(s, get_ea(s, ea)));
+				break;
+			case 0x4A: put_a(s, lsr(s, get_a(s))); break;
+			case 0x4C:
+				ea = abso(s);
+				jmp(s, ea);
+				break;
+			case 0x4D:
+				ea = abso(s);
+				put_a(s, eor(s, get_ea(s, ea)));
+				break;
+			case 0x4E:
+				ea = abso(s);
+				rmw(s, ea, lsr);
+				break;
+			case 0x50: bvc(s, rel(s)); break;
+			case 0x51:
+				ea = indy(s);
+				put_a(s, eor(s, get_ea(s, ea)));
+				break;
+			case 0x55:
+				ea = zpx(s);
+				put_a(s, eor(s, get_ea(s, ea)));
+				break;
+			case 0x56:
+				ea = zpx(s);
+				rmw(s, ea, lsr);
+				break;
+			case 0x58:
+				imp(s);
+				cli(s);
+				break;
+			case 0x59:
+				ea = absy(s);
+				put_a(s, eor(s, get_ea(s, ea)));
+				break;
+			case 0x5D:
+				ea = absx(s);
+				put_a(s, eor(s, get_ea(s, ea)));
+				break;
+			case 0x5E:
+				ea = absx(s);
+				rmw(s, ea, lsr);
+				break;
+			case 0x60:
+				imp(s);
+				rts(s);
+				break;
+			case 0x61:
+				ea = indx(s);
+				put_a(s, adc(s, get_ea(s, ea)));
+				break;
+			case 0x65:
+				ea = zp(s);
+				put_a(s, adc(s, get_ea(s, ea)));
+				break;
+			case 0x66:
+				ea = zp(s);
+				rmw(s, ea, ror);
+				break;
+			case 0x68:
+				imp(s);
+				pla(s);
+				break;
+			case 0x69:
+				ea = imm(s);
+				put_a(s, adc(s, get_ea(s, ea)));
+				break;
+			case 0x6A: put_a(s, ror(s, get_a(s))); break;
+			case 0x6C:
+				ea = ind(s);
+				jmp(s, ea);
+				break;
+			case 0x6D:
+				ea = abso(s);
+				put_a(s, adc(s, get_ea(s, ea)));
+				break;
+			case 0x6E:
+				ea = abso(s);
+				rmw(s, ea, ror);
+				break;
+			case 0x70: bvs(s, rel(s)); break;
+			case 0x71:
+				ea = indy(s);
+				put_a(s, adc(s, get_ea(s, ea)));
+				break;
+			case 0x75:
+				ea = zpx(s);
+				put_a(s, adc(s, get_ea(s, ea)));
+				break;
+			case 0x76:
+				ea = zpx(s);
+				rmw(s, ea, ror);
+				break;
+			case 0x78:
+				imp(s);
+				sei(s);
+				break;
+			case 0x79:
+				ea = absy(s);
+				put_a(s, adc(s, get_ea(s, ea)));
+				break;
+			case 0x7D:
+				ea = absx(s);
+				put_a(s, adc(s, get_ea(s, ea)));
+				break;
+			case 0x7E:
+				ea = absx(s);
+				rmw(s, ea, ror);
+				break;
+			case 0x81:
+				ea = indx(s);
+				put_ea(s, s->cpu.a, ea); // sta
+				break;
+			case 0x84:
+				ea = zp(s);
+				put_ea(s, s->cpu.y, ea); // sty
+				break;
+			case 0x85:
+				ea = zp(s);
+				put_ea(s, s->cpu.a, ea); // sta
+				break;
+			case 0x86:
+				ea = zp(s);
+				put_ea(s, s->cpu.x, ea); // stx
+				break;
+			case 0x88:
+				imp(s);
+				dey(s);
+				break;
+			case 0x8A:
+				imp(s);
+				txa(s);
+				break;
+			case 0x8C:
+				ea = abso(s);
+				put_ea(s, s->cpu.y, ea); // sty
+				break;
+			case 0x8D:
+				ea = abso(s);
+				put_ea(s, s->cpu.a, ea); // sta
+				break;
+			case 0x8E:
+				ea = abso(s);
+				put_ea(s, s->cpu.x, ea); // stx
+				break;
+			case 0x90: bcc(s, rel(s)); break;
+			case 0x91:
+				ea = indy(s);
+				put_ea(s, s->cpu.a, ea); // sta
+				break;
+			case 0x94:
+				ea = zpx(s);
+				put_ea(s, s->cpu.y, ea); // sty
+				break;
+			case 0x95:
+				ea = zpx(s);
+				put_ea(s, s->cpu.a, ea); // sta
+				break;
+			case 0x96:
+				ea = zpy(s);
+				put_ea(s, s->cpu.x, ea); // stx
+				break;
+			case 0x98:
+				imp(s);
+				tya(s);
+				break;
+			case 0x99:
+				ea = absy(s);
+				put_ea(s, s->cpu.a, ea); // sta
+				break;
+			case 0x9A:
+				imp(s);
+				txs(s);
+				break;
+			case 0x9D:
+				ea = absx(s);
+				put_ea(s, s->cpu.a, ea); // sta
+				break;
+			case 0xA0:
+				ea = imm(s);
+				ldy(s, get_ea(s, ea));
+				break;
+			case 0xA1:
+				ea = indx(s);
+				lda(s, get_ea(s, ea));
+				break;
+			case 0xA2:
+				ea = imm(s);
+				ldx(s, get_ea(s, ea));
+				break;
+			case 0xA4:
+				ea = zp(s);
+				ldy(s, get_ea(s, ea));
+				break;
+			case 0xA5:
+				ea = zp(s);
+				lda(s, get_ea(s, ea));
+				break;
+			case 0xA6:
+				ea = zp(s);
+				ldx(s, get_ea(s, ea));
+				break;
+			case 0xA8:
+				imp(s);
+				tay(s);
+				break;
+			case 0xA9:
+				ea = imm(s);
+				lda(s, get_ea(s, ea));
+				break;
+			case 0xAA:
+				imp(s);
+				tax(s);
+				break;
+			case 0xAC:
+				ea = abso(s);
+				ldy(s, get_ea(s, ea));
+				break;
+			case 0xAD:
+				ea = abso(s);
+				lda(s, get_ea(s, ea));
+				break;
+			case 0xAE:
+				ea = abso(s);
+				ldx(s, get_ea(s, ea));
+				break;
+			case 0xB0: bcs(s, rel(s)); break;
+			case 0xB1:
+				ea = indy(s);
+				lda(s, get_ea(s, ea));
+				break;
+			case 0xB4:
+				ea = zpx(s);
+				ldy(s, get_ea(s, ea));
+				break;
+			case 0xB5:
+				ea = zpx(s);
+				lda(s, get_ea(s, ea));
+				break;
+			case 0xB6:
+				ea = zpy(s);
+				ldx(s, get_ea(s, ea));
+				break;
+			case 0xB8:
+				imp(s);
+				clv(s);
+				break;
+			case 0xB9:
+				ea = absy(s);
+				lda(s, get_ea(s, ea));
+				break;
+			case 0xBA:
+				imp(s);
+				tsx(s);
+				break;
+			case 0xBC:
+				ea = absx(s);
+				ldy(s, get_ea(s, ea));
+				break;
+			case 0xBD:
+				ea = absx(s);
+				lda(s, get_ea(s, ea));
+				break;
+			case 0xBE:
+				ea = absy(s);
+				ldx(s, get_ea(s, ea));
+				break;
+			case 0xC0:
+				ea = imm(s);
+				cpy(s, get_ea(s, ea));
+				break;
+			case 0xC1:
+				ea = indx(s);
+				cmp(s, get_ea(s, ea));
+				break;
+			case 0xC4:
+				ea = zp(s);
+				cpy(s, get_ea(s, ea));
+				break;
+			case 0xC5:
+				ea = zp(s);
+				cmp(s, get_ea(s, ea));
+				break;
+			case 0xC6:
+				ea = zp(s);
+				rmw(s, ea, dec);
+				break;
+			case 0xC8:
+				imp(s);
+				iny(s);
+				break;
+			case 0xC9:
+				ea = imm(s);
+				cmp(s, get_ea(s, ea));
+				break;
+			case 0xCA:
+				imp(s);
+				dex(s);
+				break;
+			case 0xCC:
+				ea = abso(s);
+				cpy(s, get_ea(s, ea));
+				break;
+			case 0xCD:
+				ea = abso(s);
+				cmp(s, get_ea(s, ea));
+				break;
+			case 0xCE:
+				ea = abso(s);
+				rmw(s, ea, dec);
+				break;
+			case 0xD0: bne(s, rel(s)); break;
+			case 0xD1:
+				ea = indy(s);
+				cmp(s, get_ea(s, ea));
+				break;
+			case 0xD5:
+				ea = zpx(s);
+				cmp(s, get_ea(s, ea));
+				break;
+			case 0xD6:
+				ea = zpx(s);
+				rmw(s, ea, dec);
+				break;
+			case 0xD8:
+				imp(s);
+				cld(s);
+				break;
+			case 0xD9:
+				ea = absy(s);
+				cmp(s, get_ea(s, ea));
+				break;
+			case 0xDD:
+				ea = absx(s);
+				cmp(s, get_ea(s, ea));
+				break;
+			case 0xDE:
+				ea = absx(s);
+				rmw(s, ea, dec);
+				break;
+			case 0xE0:
+				ea = imm(s);
+				cpx(s, get_ea(s, ea));
+				break;
+			case 0xE1:
+				ea = indx(s);
+				put_a(s, sbc(s, get_ea(s, ea)));
+				break;
+			case 0xE4:
+				ea = zp(s);
+				cpx(s, get_ea(s, ea));
+				break;
+			case 0xE5:
+				ea = zp(s);
+				put_a(s, sbc(s, get_ea(s, ea)));
+				break;
+			case 0xE6:
+				ea = zp(s);
+				rmw(s, ea, inc);
+				break;
+			case 0xE8:
+				imp(s);
+				inx(s);
+				break;
+			case 0xE9:
+				ea = imm(s);
+				put_a(s, sbc(s, get_ea(s, ea)));
+				break;
+			case 0xEB:
+				ea = imm(s);
+				put_a(s, sbc(s, get_ea(s, ea)));
+				break;
+			case 0xEC:
+				ea = abso(s);
+				cpx(s, get_ea(s, ea));
+				break;
+			case 0xED:
+				ea = abso(s);
+				put_a(s, sbc(s, get_ea(s, ea)));
+				break;
+			case 0xEE:
+				ea = abso(s);
+				rmw(s, ea, inc);
+				break;
+			case 0xF0: beq(s, rel(s)); break;
+			case 0xF1:
+				ea = indy(s);
+				put_a(s, sbc(s, get_ea(s, ea)));
+				break;
+			case 0xF5:
+				ea = zpx(s);
+				put_a(s, sbc(s, get_ea(s, ea)));
+				break;
+			case 0xF6:
+				ea = zpx(s);
+				rmw(s, ea, inc);
+				break;
+			case 0xF8:
+				imp(s);
+				sed(s);
+				break;
+			case 0xF9:
+				ea = absy(s);
+				put_a(s, sbc(s, get_ea(s, ea)));
+				break;
+			case 0xFD:
+				ea = absx(s);
+				put_a(s, sbc(s, get_ea(s, ea)));
+				break;
+			case 0xFE:
+				ea = absx(s);
+				rmw(s, ea, inc);
+				break;
 
-		case 0x83: sax(s, indx(s)); break;
-		case 0x87: sax(s, zp(s)); break;
-		case 0x8F: sax(s, abso(s)); break;
-		case 0x97: sax(s, zpy(s)); break;
+			// --- Undocumented opcodes -------------------------------------------
+			case 0x03: slo(s, indx(s)); break;
+			case 0x07: slo(s, zp(s)); break;
+			case 0x0F: slo(s, abso(s)); break;
+			case 0x13: slo(s, indy(s)); break;
+			case 0x17: slo(s, zpx(s)); break;
+			case 0x1B: slo(s, absy(s)); break;
+			case 0x1F: slo(s, absx(s)); break;
 
-		case 0xA3: lax(s, get_ea(s, indx(s))); break;
-		case 0xA7: lax(s, get_ea(s, zp(s))); break;
-		case 0xAF: lax(s, get_ea(s, abso(s))); break;
-		case 0xB3: lax(s, get_ea(s, indy(s))); break;
-		case 0xB7: lax(s, get_ea(s, zpy(s))); break;
-		case 0xBF: lax(s, get_ea(s, absy(s))); break;
+			case 0x23: rla(s, indx(s)); break;
+			case 0x27: rla(s, zp(s)); break;
+			case 0x2F: rla(s, abso(s)); break;
+			case 0x33: rla(s, indy(s)); break;
+			case 0x37: rla(s, zpx(s)); break;
+			case 0x3B: rla(s, absy(s)); break;
+			case 0x3F: rla(s, absx(s)); break;
 
-		case 0xC3: dcp(s, indx(s)); break;
-		case 0xC7: dcp(s, zp(s)); break;
-		case 0xCF: dcp(s, abso(s)); break;
-		case 0xD3: dcp(s, indy(s)); break;
-		case 0xD7: dcp(s, zpx(s)); break;
-		case 0xDB: dcp(s, absy(s)); break;
-		case 0xDF: dcp(s, absx(s)); break;
+			case 0x43: sre(s, indx(s)); break;
+			case 0x47: sre(s, zp(s)); break;
+			case 0x4F: sre(s, abso(s)); break;
+			case 0x53: sre(s, indy(s)); break;
+			case 0x57: sre(s, zpx(s)); break;
+			case 0x5B: sre(s, absy(s)); break;
+			case 0x5F: sre(s, absx(s)); break;
 
-		case 0xE3: isc(s, indx(s)); break;
-		case 0xE7: isc(s, zp(s)); break;
-		case 0xEF: isc(s, abso(s)); break;
-		case 0xF3: isc(s, indy(s)); break;
-		case 0xF7: isc(s, zpx(s)); break;
-		case 0xFB: isc(s, absy(s)); break;
-		case 0xFF: isc(s, absx(s)); break;
+			case 0x63: rra(s, indx(s)); break;
+			case 0x67: rra(s, zp(s)); break;
+			case 0x6F: rra(s, abso(s)); break;
+			case 0x73: rra(s, indy(s)); break;
+			case 0x77: rra(s, zpx(s)); break;
+			case 0x7B: rra(s, absy(s)); break;
+			case 0x7F: rra(s, absx(s)); break;
 
-		case 0x0B:
-		case 0x2B: anc(s, get_ea(s, imm(s))); break;
-		case 0x4B: alr(s, get_ea(s, imm(s))); break;
-		case 0x6B: arr(s, get_ea(s, imm(s))); break;
-		case 0x8B: ane(s, get_ea(s, imm(s))); break;
-		case 0xAB: lxa(s, get_ea(s, imm(s))); break;
-		case 0xCB: sbx(s, get_ea(s, imm(s))); break;
-		case 0xBB: las(s, get_ea(s, absy(s))); break;
+			case 0x83: sax(s, indx(s)); break;
+			case 0x87: sax(s, zp(s)); break;
+			case 0x8F: sax(s, abso(s)); break;
+			case 0x97: sax(s, zpy(s)); break;
 
-		case 0x93: sh_store(s, indy_base(s), s->cpu.y, s->cpu.a & s->cpu.x); break; // SHA (ind),Y
-		case 0x9F: sh_store(s, abs_base(s), s->cpu.y, s->cpu.a & s->cpu.x); break;  // SHA abs,Y
-		case 0x9E: sh_store(s, abs_base(s), s->cpu.y, s->cpu.x); break;             // SHX abs,Y
-		case 0x9C: sh_store(s, abs_base(s), s->cpu.x, s->cpu.y); break;             // SHY abs,X
-		case 0x9B:                                                                  // TAS abs,Y
-			s->cpu.sp = s->cpu.a & s->cpu.x;
-			sh_store(s, abs_base(s), s->cpu.y, s->cpu.sp);
-			break;
+			case 0xA3: lax(s, get_ea(s, indx(s))); break;
+			case 0xA7: lax(s, get_ea(s, zp(s))); break;
+			case 0xAF: lax(s, get_ea(s, abso(s))); break;
+			case 0xB3: lax(s, get_ea(s, indy(s))); break;
+			case 0xB7: lax(s, get_ea(s, zpy(s))); break;
+			case 0xBF: lax(s, get_ea(s, absy(s))); break;
 
-			// clang-format off
+			case 0xC3: dcp(s, indx(s)); break;
+			case 0xC7: dcp(s, zp(s)); break;
+			case 0xCF: dcp(s, abso(s)); break;
+			case 0xD3: dcp(s, indy(s)); break;
+			case 0xD7: dcp(s, zpx(s)); break;
+			case 0xDB: dcp(s, absy(s)); break;
+			case 0xDF: dcp(s, absx(s)); break;
+
+			case 0xE3: isc(s, indx(s)); break;
+			case 0xE7: isc(s, zp(s)); break;
+			case 0xEF: isc(s, abso(s)); break;
+			case 0xF3: isc(s, indy(s)); break;
+			case 0xF7: isc(s, zpx(s)); break;
+			case 0xFB: isc(s, absy(s)); break;
+			case 0xFF: isc(s, absx(s)); break;
+
+			case 0x0B:
+			case 0x2B: anc(s, get_ea(s, imm(s))); break;
+			case 0x4B: alr(s, get_ea(s, imm(s))); break;
+			case 0x6B: arr(s, get_ea(s, imm(s))); break;
+			case 0x8B: ane(s, get_ea(s, imm(s))); break;
+			case 0xAB: lxa(s, get_ea(s, imm(s))); break;
+			case 0xCB: sbx(s, get_ea(s, imm(s))); break;
+			case 0xBB: las(s, get_ea(s, absy(s))); break;
+
+			case 0x93: sh_store(s, indy_base(s), s->cpu.y, s->cpu.a & s->cpu.x); break; // SHA (ind),Y
+			case 0x9F: sh_store(s, abs_base(s), s->cpu.y, s->cpu.a & s->cpu.x); break;  // SHA abs,Y
+			case 0x9E: sh_store(s, abs_base(s), s->cpu.y, s->cpu.x); break;             // SHX abs,Y
+			case 0x9C: sh_store(s, abs_base(s), s->cpu.x, s->cpu.y); break;             // SHY abs,X
+			case 0x9B:                                                                  // TAS abs,Y
+				s->cpu.sp = s->cpu.a & s->cpu.x;
+				sh_store(s, abs_base(s), s->cpu.y, s->cpu.sp);
+				break;
+
+				// clang-format off
 		// NOPs that still read their operand, and so can touch I/O.
 		case 0x1A: case 0x3A: case 0x5A: case 0x7A: case 0xDA: case 0xFA: break;
 		case 0x80: case 0x82: case 0x89: case 0xC2: case 0xE2: imm(s); break;
@@ -1612,23 +1781,118 @@ void lib64::cpu_exec(machine_state* s, const int32_t tick_count)
 		case 0x14: case 0x34: case 0x54: case 0x74: case 0xD4: case 0xF4: get_ea(s, zpx(s)); break;
 		case 0x0C: get_ea(s, abso(s)); break;
 		case 0x1C: case 0x3C: case 0x5C: case 0x7C: case 0xDC: case 0xFC: get_ea(s, absx(s)); break;
-		// clang-format on
-		default:
-		{
-			// What is left is JAM: the CPU stops. Leave the PC on the opcode so it
-			// spins there, as the opcode table's zero length says.
-			const int len = opcodes[opcode].length;
-			s->cpu.pc = static_cast<uint16_t>(s->cpu.pc + (len == 0 ? -1 : len - 1));
-			break;
-		}
+				// clang-format on
+			default:
+			{
+				// What is left is JAM: the CPU stops. Leave the PC on the opcode so it
+				// spins there, as the opcode table's zero length says.
+				const int len = opcodes[opcode].length;
+				if (len == 0)
+				{
+					s->cpu_halted = true;
+					jammed = true;
+				}
+				s->cpu.pc = static_cast<uint16_t>(s->cpu.pc + (len == 0 ? -1 : len - 1));
+				break;
+			}
+			}
+
+			s->bus_delay = 0;
+			s->clock_ticks += static_cast<int32_t>(ticktable[opcode]);
+			// 6502 read instructions with abs,X / abs,Y / (ind),Y addressing take one
+			// extra cycle when the effective address crosses a page boundary.
+			if (s->penalty_addr && penalty_op(opcode)) s->clock_ticks += 1;
+			s->instruction_count++;
+			s->step_hardware(static_cast<int32_t>(s->clock_ticks - cycles_before));
+
+			if constexpr (Debug)
+			{
+				++instructions_run;
+				if (dbg) dbg->imm_addr = -1;
+
+				if (dbg && dbg->profiling)
+				{
+					const auto delta = static_cast<uint64_t>(s->clock_ticks - cycles_before);
+					dbg->profile.total_cycles += delta;
+					++dbg->profile.total_instructions;
+					if (dbg->profile.pc_cycles.size() == 65536)
+					{
+						dbg->profile.pc_cycles[instr_pc] += delta;
+						++dbg->profile.pc_hits[instr_pc];
+					}
+					if (opcode == 0x40 && dbg->irq_depth > 0) // RTI
+					{
+						if (--dbg->irq_depth == 0)
+						{
+							const auto dur = static_cast<uint64_t>(s->clock_ticks - dbg->irq_start_cycles);
+							dbg->profile.irq_cycles += dur;
+							if (dur > dbg->profile.max_irq_cycles) dbg->profile.max_irq_cycles = dur;
+						}
+					}
+				}
+
+				if (opcode == 0x20)
+				{
+					++depth;
+					saw_call = true;
+				}
+				else if (opcode == 0x00)
+				{
+					++depth;
+				}
+				else if (opcode == 0x60 || opcode == 0x40)
+				{
+					--depth;
+				}
+
+				if (opts.stop_on_traps)
+				{
+					if (jammed && (!dbg || dbg->break_on_jam))
+					{
+						return {
+							stop_reason::jam, 0, instr_pc, 0, 0, 0, false, static_cast<uint16_t>(s->vic.raster_line),
+							s->clock_ticks};
+					}
+					if (dbg && dbg->wp_triggered)
+					{
+						dbg->wp_triggered = false;
+						return dbg->pending_event;
+					}
+				}
+
+				if (opts.stop_depth >= 0 && saw_call && depth <= opts.stop_depth)
+				{
+					return {
+						stop_reason::step_done, 0, s->cpu.pc, 0, 0, 0, false, static_cast<uint16_t>(s->vic.raster_line),
+						s->clock_ticks};
+				}
+
+				if (opts.target_raster >= 0)
+				{
+					const int32_t cur_raster = s->vic.raster_line;
+					if (!left_target_raster && cur_raster != opts.target_raster) left_target_raster = true;
+					if (left_target_raster && raster_crossed(raster_before, cur_raster, opts.target_raster))
+					{
+						return {stop_reason::raster, 0, s->cpu.pc, 0, 0, 0, false, static_cast<uint16_t>(cur_raster),
+						        s->clock_ticks};
+					}
+				}
+			}
 		}
 
-		s->bus_delay = 0;
-		s->clock_ticks += static_cast<int32_t>(ticktable[opcode]);
-		// 6502 read instructions with abs,X / abs,Y / (ind),Y addressing take one
-		// extra cycle when the effective address crosses a page boundary.
-		if (s->penalty_addr && penalty_op(opcode)) s->clock_ticks += 1;
-		s->instruction_count++;
-		s->step_hardware(static_cast<int32_t>(s->clock_ticks - cycles_before));
+		return {};
 	}
+} // namespace
+
+void lib64::cpu_exec(machine_state* s, const int32_t tick_count)
+{
+	cpu_run_options opts;
+	opts.max_cycles = tick_count;
+	opts.stop_on_traps = false;
+	(void)cpu_exec_impl<false>(s, opts);
+}
+
+debug_event lib64::cpu_exec_debug(machine_state* s, const cpu_run_options& opts)
+{
+	return cpu_exec_impl<true>(s, opts);
 }

@@ -28,5 +28,8 @@ namespace lib64
 	// Addresses that select an I/O register return the RAM hidden underneath.
 	uint8_t debug_peek(const machine_state* s, uint16_t address);
 
+	// Side-effect-free peek from any named address space.
+	uint8_t debug_peek_space(const machine_state* s, memory_space space, uint16_t address);
+
 	void debug_capture(const machine_state* s, debug_snapshot& out);
 }

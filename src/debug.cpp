@@ -112,6 +112,11 @@ int lib64::disassemble_6502(const uint16_t address, const uint8_t bytes[3], char
 	return length;
 }
 
+int lib64::disassemble(const uint16_t address, const uint8_t bytes[3], char* out, const size_t out_size) noexcept
+{
+	return disassemble_6502(address, bytes, out, out_size);
+}
+
 uint8_t lib64::debug_peek(const machine_state* s, const uint16_t address)
 {
 	if (s->raw_ram) return s->RAM[address];
@@ -135,6 +140,49 @@ uint8_t lib64::debug_peek(const machine_state* s, const uint16_t address)
 	}
 }
 
+uint8_t lib64::debug_peek_space(const machine_state* s, const memory_space space, const uint16_t address)
+{
+	switch (space)
+	{
+	case memory_space::cpu: return debug_peek(s, address);
+	case memory_space::ram: return s->RAM[address];
+	case memory_space::color: return s->color_ram[address & 0x03FF] & 0x0F;
+	case memory_space::vic:
+	{
+		const int reg = address & 0x3F;
+		if (reg == 0x12) return static_cast<uint8_t>(s->vic.raster_line & 0xFF);
+		if (reg == 0x11) return static_cast<uint8_t>((s->vic.regs[0x11] & 0x7F) | ((s->vic.raster_line & 0x100) >> 1));
+		if (reg == 0x19) return static_cast<uint8_t>(s->vic.irq_status | 0x70);
+		if (reg == 0x1A) return static_cast<uint8_t>(s->vic.irq_enable | 0xF0);
+		if (reg >= 0x2F) return 0xFF;
+		return s->vic.regs[reg];
+	}
+	case memory_space::cia1:
+	case memory_space::cia2:
+	{
+		const cia_chip& c = (space == memory_space::cia1) ? s->cia1 : s->cia2;
+		const int reg = address & 0x0F;
+		switch (reg)
+		{
+		case 0x04: return static_cast<uint8_t>(c.timer_a_counter & 0xFF);
+		case 0x05: return static_cast<uint8_t>((c.timer_a_counter >> 8) & 0xFF);
+		case 0x06: return static_cast<uint8_t>(c.timer_b_counter & 0xFF);
+		case 0x07: return static_cast<uint8_t>((c.timer_b_counter >> 8) & 0xFF);
+		case 0x08:
+		case 0x09:
+		case 0x0A:
+		case 0x0B: return c.tod[reg - 8];
+		case 0x0D: return c.icr_data;
+		case 0x0E: return c.cra;
+		case 0x0F: return c.crb;
+		default: return c.regs[reg];
+		}
+	}
+	case memory_space::sid: return s->sid_regs[address & 0x1F];
+	}
+	return 0;
+}
+
 void lib64::debug_capture(const machine_state* s, debug_snapshot& out)
 {
 	out.pc = s->cpu.pc;
@@ -147,6 +195,7 @@ void lib64::debug_capture(const machine_state* s, debug_snapshot& out)
 	out.instructions = s->instruction_count;
 	out.irq_pending = s->irq_pending;
 	out.nmi_pending = s->nmi_pending;
+	out.halted = s->cpu_halted;
 
 	const uint8_t ddr = s->RAM[0];
 	out.port = static_cast<uint8_t>((s->RAM[1] & ddr) | (0x17 & ~ddr));
@@ -156,6 +205,11 @@ void lib64::debug_capture(const machine_state* s, debug_snapshot& out)
 	out.char_on = s->is_char_on;
 	out.cart_inserted = s->cart.enabled;
 
+	out.irq_vector = static_cast<uint16_t>(s->RAM[0x0314] | (s->RAM[0x0315] << 8));
+	out.nmi_vector = static_cast<uint16_t>(s->RAM[0x0318] | (s->RAM[0x0319] << 8));
+	out.hw_irq_vector = static_cast<uint16_t>(s->RAM[0xFFFE] | (s->RAM[0xFFFF] << 8));
+	out.hw_nmi_vector = static_cast<uint16_t>(s->RAM[0xFFFA] | (s->RAM[0xFFFB] << 8));
+
 	// VIC-II, from the register file the picture is drawn from.
 	const uint8_t* const vic = s->vic.regs;
 	out.ctrl1 = vic[0x11];
@@ -163,6 +217,9 @@ void lib64::debug_capture(const machine_state* s, debug_snapshot& out)
 	out.mem_ptr = vic[0x18];
 	out.border = vic[0x20] & 0x0F;
 	out.background = vic[0x21] & 0x0F;
+	for (int i = 0; i < 3; ++i) out.bg_colors[i] = vic[0x22 + i] & 0x0F;
+	out.sprite_mc[0] = vic[0x25] & 0x0F;
+	out.sprite_mc[1] = vic[0x26] & 0x0F;
 	out.raster = static_cast<uint16_t>(s->vic.raster_line);
 	out.raster_compare = s->vic.raster_compare;
 	out.vic_irq_enable = s->vic.irq_enable;
@@ -177,6 +234,21 @@ void lib64::debug_capture(const machine_state* s, debug_snapshot& out)
 	out.screen_base = static_cast<uint16_t>(out.vic_bank + ((out.mem_ptr >> 4) & 0x0F) * 0x0400);
 	out.char_base = static_cast<uint16_t>(out.vic_bank + ((out.mem_ptr >> 1) & 0x07) * 0x0800);
 	out.bitmap_base = static_cast<uint16_t>(out.vic_bank + ((out.mem_ptr & 0x08) ? 0x2000 : 0));
+
+	for (int i = 0; i < 8; ++i)
+	{
+		const auto bit = static_cast<uint8_t>(1u << i);
+		sprite_snapshot& sp = out.sprites[i];
+		sp.x = static_cast<uint16_t>(vic[i * 2] | ((vic[0x10] & bit) ? 0x100 : 0));
+		sp.y = vic[i * 2 + 1];
+		sp.pointer = s->RAM[static_cast<uint16_t>(out.screen_base + 0x03F8 + i)];
+		sp.color = vic[0x27 + i] & 0x0F;
+		sp.enabled = (vic[0x15] & bit) != 0;
+		sp.multicolor = (vic[0x1C] & bit) != 0;
+		sp.expand_x = (vic[0x1D] & bit) != 0;
+		sp.expand_y = (vic[0x17] & bit) != 0;
+		sp.behind_bg = (vic[0x1B] & bit) != 0;
+	}
 
 	{
 		const bool ecm = (out.ctrl1 & 0x40) != 0;

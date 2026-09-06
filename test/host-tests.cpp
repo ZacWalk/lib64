@@ -78,7 +78,8 @@ namespace
 
 		lib64::host::session machine(fixture("example.prg"), {});
 		std::vector<std::string> asked;
-		machine.start({}, {}, [&asked](const std::string_view name, std::function<void(platform::worker_thread&)>)
+		machine.start({}, {},
+		              [&asked](const std::string_view name, const std::function<void(platform::worker_thread&)>&)
 		{
 			asked.emplace_back(name);
 			return platform::worker_thread_ptr{};
@@ -95,9 +96,9 @@ namespace
 	// key of the matrix.
 	void test_host_keys(test_runner& tests)
 	{
-		tests.check(!lib64::host::c64_key(platform::keys::ESCAPE).has_value(), "Escape is the host's");
-		tests.check(lib64::host::c64_key(platform::keys::PAUSE) == lib64::key::run_stop &&
-		                lib64::host::c64_key(platform::keys::F9) == lib64::key::run_stop,
+		tests.check(!lib64::host::c64_key(platform::key::escape).has_value(), "Escape is the host's");
+		tests.check(lib64::host::c64_key(platform::key::pause) == lib64::key::run_stop &&
+		                lib64::host::c64_key(platform::key::f9) == lib64::key::run_stop,
 		            "Pause and F9 are RUN/STOP");
 
 		lib64::host::session machine(fixture("example.prg"), {});
@@ -106,18 +107,18 @@ namespace
 
 		lib64::host::keyboard keys;
 		std::vector<std::int16_t> pcm(lib64::host::session::max_frame_samples);
-		tests.check(keys.press(machine, platform::keys::PAUSE, false), "RUN/STOP is taken");
+		tests.check(keys.press(machine, platform::key::pause, false), "RUN/STOP is taken");
 		machine.frame(m, pcm.data(), false);
 		tests.check(m.key_held(7, 7), "and held where the C64 has it");
 
 		keys.release_all(machine);
-		tests.check(keys.press(machine, platform::keys::PRIOR, false), "RESTORE is taken");
+		tests.check(keys.press(machine, platform::key::page_up, false), "RESTORE is taken");
 		machine.frame(m, pcm.data(), false);
 		auto held = false;
 		for (int row = 0; row < 8; ++row)
 			for (int col = 0; col < 8; ++col) held = held || m.key_held(row, col);
 		tests.check(!held, "and holds no key of the matrix");
-		tests.check(!keys.press(machine, platform::keys::ESCAPE, false), "Escape is left to the host");
+		tests.check(!keys.press(machine, platform::key::escape, false), "Escape is left to the host");
 	}
 
 	// A tune rendered as a player reads it: its header's texts and details, its samples - the same however often they
@@ -173,7 +174,7 @@ namespace
 	{
 		std::vector<std::uint8_t> header(0x7C, 0);
 		const std::string_view title = "Tune";
-		std::copy(title.begin(), title.end(), header.begin() + 0x16);
+		std::ranges::copy(title, header.begin() + 0x16);
 		header[0x36] = 'J';
 		header[0x37] = 0xF8; // ø
 		header[0x38] = 'r';

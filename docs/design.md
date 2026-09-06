@@ -32,7 +32,7 @@ part leaves out.
 | `include/lib64/` | The public API, in `namespace lib64` |
 | `src/` | The emulator: the `lib64` static library, built with MSVC or GCC. Platform independent: no Windows headers, file system or threads |
 | `host/` | The [host library](#host-library), `lib64::host`, which desktop hosts share over libdesktop |
-| `app/` | A Windows and Linux host on libdesktop. Owns media files, which host key stands for which C64 key, menus, presentation, settings, and the emulation thread and its audio clock |
+| `app/` | A Windows, Linux and macOS host on libdesktop. Owns media and source files, host-to-C64 key mapping, Play/Simple/Advanced debugger views, menus, settings, MCP tools, and the emulation thread and audio clock |
 | `test/` | A console harness that drives the library headlessly, and its fixtures |
 
 `host/` and `app/` use the public headers alone, a hard boundary around the
@@ -443,16 +443,31 @@ padding and graphics characters. `draw_listing()` draws the screen codes from
 the character ROM's upper-case and graphics set into pixels in the frame's
 format, graphics characters as the C64 draws them.
 
-## Introspection
+## Introspection, debugging and assembly
 
-`capture_debug()` answers a `debug_snapshot` of the CPU, banking, VIC, CIA and
-SID state and a disassembly window around the PC. It is strictly side-effect
-free: latching registers are read from the emulated chip state, never through
-the bus, so a debug overlay can never acknowledge an interrupt out from under a
-program. `peek()` reads memory as the CPU sees it, the same way.
+`capture_debug()` answers a `debug_snapshot` of the CPU, banking, interrupt
+vectors, VIC-II (including all eight sprites), CIA and SID state and a
+disassembly window around the PC. It is strictly side-effect free: latching
+registers are read from the emulated chip state, never through the bus, so a
+debug overlay can never acknowledge an interrupt out from under a program.
+`peek()` reads memory through the current banking or from a named space
+(`cpu`, `ram`, `color`, `vic`, `cia1`, `cia2`, `sid`), the same way; `poke()`,
+`load_ram()` and `set_registers()` mutate state for testing.
 
-`src/assembler.cpp`, a two-pass 6502 assembler over the same opcode table, is
-the test suite's and not part of the public API.
+Execution debugging (`step_instruction`, `step_over`, `step_out`, `exec_debug`,
+`exec_frame_debug`, `run_to_raster`), breakpoints, read/write/change
+watchpoints, `BRK`/`JAM` traps, the instruction trace ring buffer and the
+per-PC/span cycle profiler all run through a separate debug instantiation of
+`cpu_exec`, so normal emulation keeps zero overhead when none are active.
+`save_snapshot()` and `restore_snapshot()` copy the full hardware state
+independently of active debugger traps.
+
+`include/lib64/assembler.h` (`src/assembler.cpp`), a two-pass 6502 assembler
+over the shared opcode table, and `include/lib64/basic.h` (`src/basic.cpp`),
+a Commodore BASIC V2 tokenizer, are part of the platform-independent public
+API so hosts can assemble `.asm` projects (returning segments, symbols and a
+source-line map) and tokenize `.bas` programs without doing file I/O inside
+`src/`.
 
 ## Host library
 
@@ -499,18 +514,27 @@ there.
 `app/app.cpp` is a `ui::shell` application linked to libdesktop's `core`,
 `platform`, `render` and `ui` libraries. The shell makes the window, its menu
 bar and the element tree, and offers keys to the menus' accelerators before the
-app; the app makes the content - the C64's picture, the debug panel beside it
-and their splitter - and handles drops and splitter input.
+app; the app makes the content - the C64's picture, its optional raster/sprite
+overlay, the splitter, and either the retro Simple debug panel or the native
+Advanced debugger workbench - and handles drops and splitter input. What runs
+apart from the window - the menus' commands, the frames handed to the UI thread
+- keeps the window's and the content's ids and finds them as it uses them, so
+it never reaches either once it has gone.
 
 The emulator runs on its own thread, a `platform::start_thread` loop that
 emulates one PAL frame at a time, publishes a triple-buffered snapshot and hands
 it to the UI thread as a task. There the snapshot is presented as a view of its
 pixels (`core::packed_view`), which the `ui::surface_element` showing the
 picture copies into a surface it keeps, scaled by whole multiples with point
-sampling: the texture is updated in place and only the picture presented again,
-nothing painted. The debug panel, drawn with the C64's own character ROM, is a
-picture of its own. The host mutex only serialises machine control operations
-against the thread; presenting never takes it and never touches the machine.
+sampling: in Play and Simple modes the texture is updated in place and only the
+picture presented again, nothing painted. In Simple mode the retro debug panel,
+drawn with the C64's own character ROM, is a picture of its own; in Advanced
+mode a native `libdesktop` workbench (`ui::tab_view`, syntax-highlighted
+`ui::doc_view`, 64 KiB `ui::hex_view`, telemetry and sprite/VIC cards) sits
+beside the picture, and a translucent `ui::canvas_element` overlay draws raster
+lines and sprite bounding boxes directly over `screen().picture_bounds()`. The
+host mutex only serialises machine control operations against the thread;
+presenting never takes it and never touches the machine.
 
 A `ui::step_pacer` says when the thread's next frame is due:
 
@@ -543,13 +567,15 @@ Losing the keyboard, to another window or an open menu, releases matrix and
 joystick alike. While paused nothing runs a frame, so keys go straight to the
 matrix. RESTORE is a separate NMI pulse.
 
-An agent's session (`-mcp`, libdesktop's
-[docs/agent.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/agent.md))
+An agent's session (`-mcp`, [docs/mcp.md](mcp.md) and libdesktop's
+[docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md))
 is served from the same loop, as `platform::pump_events` hands its calls over.
 Its window, out of sight, opens no audio device and reads and writes no
-settings, as `-test`'s does. `c64_open` starts a file through the path a drop
-takes, and `c64_type` hands text to `machine::type_text`, the KERNAL's keyboard
-buffer.
+settings, as `-test`'s does. Twelve domain tools (`c64_open`, `c64_list`,
+`c64_type`, `c64_wait`, `c64_joystick`, `c64_sid`, `c64_step`,
+`c64_run_script`, `c64_debug`, `c64_memory`, `c64_trap` and `c64_snapshot`)
+drive loading, assembly/reload, deterministic stepping, profiling, symbolic
+traps, snapshots and inspection through the same public library API.
 
 ## Rules that keep this working
 

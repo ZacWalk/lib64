@@ -17,6 +17,9 @@ namespace lib64
 	// pixels of border either side and 36 above and below.
 	inline constexpr int frame_width = 384;
 	inline constexpr int frame_height = 272;
+	// First PAL raster line shown at row 0 of the framebuffer (screen starts at 51,
+	// with 36 border lines above it).
+	inline constexpr int first_visible_raster = 15;
 
 	// The C64's sixteen colours, as VICE's default palette has them, 0x00RRGGBB.
 	// clang-format off

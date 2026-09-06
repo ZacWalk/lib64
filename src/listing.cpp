@@ -94,7 +94,7 @@ namespace
 	// A name as a drive compares it: up to the first $A0 padding byte or NUL.
 	std::vector<uint8_t> stored_name(const std::span<const uint8_t> field)
 	{
-		const auto end = std::find_if(field.begin(), field.end(), [](const uint8_t c) { return c == 0xA0 || c == 0; });
+		const auto end = std::ranges::find_if(field, [](const uint8_t c) { return c == 0xA0 || c == 0; });
 		return {field.begin(), end};
 	}
 

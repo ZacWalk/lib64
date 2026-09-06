@@ -359,62 +359,62 @@ namespace lib64::host
 		_status = status::stopped;
 	}
 
-	std::optional<lib64::key> c64_key(const char32_t key)
+	std::optional<lib64::key> c64_key(const platform::key key)
 	{
-		// Only letters and digits are characters: other key codes share values with lower-case ASCII.
-		if ((key >= U'A' && key <= U'Z') || (key >= U'0' && key <= U'9')) return lib64::key_for_character(key);
+		if (const auto ch = platform::key_to_ascii(key); ch != '\0')
+			return lib64::key_for_character(static_cast<char32_t>(static_cast<unsigned char>(ch)));
 
 		using enum lib64::key;
 
 		switch (key)
 		{
-		case platform::keys::OEM_COMMA: return comma;
-		case platform::keys::OEM_PERIOD: return period;
-		case platform::keys::OEM_2: return slash;
-		case platform::keys::OEM_1: return semicolon;
-		case platform::keys::OEM_MINUS: return minus;
-		case platform::keys::OEM_PLUS: return plus;
-		case platform::keys::OEM_3: return left_arrow;
-		case platform::keys::OEM_7: return colon;
-		case platform::keys::OEM_4: return at;
-		case platform::keys::OEM_6: return asterisk;
-		case platform::keys::OEM_5:
-		case platform::keys::OEM_102: return up_arrow;
-		case platform::keys::NEXT: return equals;
-		case platform::keys::END: return pound;
-		case platform::keys::RETURN: return return_;
-		case platform::keys::SPACE: return space;
-		case platform::keys::BACK:
-		case platform::keys::DEL: return inst_del;
-		case platform::keys::INSERT: return insert;
-		case platform::keys::SHIFT: return left_shift;
-		case platform::keys::CONTROL: return ctrl;
-		case platform::keys::TAB: return commodore;
-		case platform::keys::HOME: return clr_home;
+		case platform::key::comma: return comma;
+		case platform::key::period: return period;
+		case platform::key::slash: return slash;
+		case platform::key::semicolon: return semicolon;
+		case platform::key::minus: return minus;
+		case platform::key::equal: return plus;
+		case platform::key::grave: return left_arrow;
+		case platform::key::apostrophe: return colon;
+		case platform::key::left_bracket: return at;
+		case platform::key::right_bracket: return asterisk;
+		case platform::key::backslash:
+		case platform::key::oem_102: return up_arrow;
+		case platform::key::page_down: return equals;
+		case platform::key::end: return pound;
+		case platform::key::enter: return return_;
+		case platform::key::space: return space;
+		case platform::key::backspace:
+		case platform::key::del: return inst_del;
+		case platform::key::insert: return insert;
+		case platform::key::shift: return left_shift;
+		case platform::key::control: return ctrl;
+		case platform::key::tab: return commodore;
+		case platform::key::home: return clr_home;
 		// Escape leaves the machine, so RUN/STOP is on Pause and F9.
-		case platform::keys::PAUSE:
-		case platform::keys::F9: return run_stop;
-		case platform::keys::F1: return f1;
-		case platform::keys::F2: return f2;
-		case platform::keys::F3: return f3;
-		case platform::keys::F4: return f4;
-		case platform::keys::F5: return f5;
-		case platform::keys::F6: return f6;
-		case platform::keys::F7: return f7;
-		case platform::keys::F8: return f8;
+		case platform::key::pause:
+		case platform::key::f9: return run_stop;
+		case platform::key::f1: return f1;
+		case platform::key::f2: return f2;
+		case platform::key::f3: return f3;
+		case platform::key::f4: return f4;
+		case platform::key::f5: return f5;
+		case platform::key::f6: return f6;
+		case platform::key::f7: return f7;
+		case platform::key::f8: return f8;
 		default: return std::nullopt;
 		}
 	}
 
 	namespace
 	{
-		std::uint8_t joystick_bit(const char32_t key)
+		std::uint8_t joystick_bit(const platform::key key)
 		{
-			if (key == platform::keys::UP) return session::joy_up;
-			if (key == platform::keys::DOWN) return session::joy_down;
-			if (key == platform::keys::LEFT) return session::joy_left;
-			if (key == platform::keys::RIGHT) return session::joy_right;
-			if (key == platform::keys::SPACE) return session::joy_fire;
+			if (key == platform::key::up) return session::joy_up;
+			if (key == platform::key::down) return session::joy_down;
+			if (key == platform::key::left) return session::joy_left;
+			if (key == platform::key::right) return session::joy_right;
+			if (key == platform::key::space) return session::joy_fire;
 			return 0;
 		}
 
@@ -425,10 +425,10 @@ namespace lib64::host
 		}
 	}
 
-	bool keyboard::press(session& target, const char32_t key, const bool repeat)
+	bool keyboard::press(session& target, const platform::key key, const bool repeat)
 	{
 		// RESTORE is not a held key but a pulse on the NMI line.
-		if (key == platform::keys::PRIOR)
+		if (key == platform::key::page_up)
 		{
 			if (!repeat) target.restore();
 			return true;
@@ -439,7 +439,7 @@ namespace lib64::host
 		// Space is the joystick's fire and the C64's space bar both, as in lib64's own host, so a title screen that
 		// waits for SPACE starts as one that waits for fire does.
 		held_key held{key, joystick_bit(key), std::nullopt};
-		if (!held.joystick || key == platform::keys::SPACE) held.c64 = c64_key(key);
+		if (!held.joystick || key == platform::key::space) held.c64 = c64_key(key);
 		if (!held.joystick && !held.c64) return false;
 
 		if (held.joystick)

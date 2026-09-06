@@ -6,6 +6,7 @@
 
 #include "cartridge.h"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -134,7 +135,7 @@ void cartridge::reset()
 	if (hw_type == cart_type::EASYFLASH)
 	{
 		easyflash_control = 0;
-		std::fill(easyflash_ram.begin(), easyflash_ram.end(), static_cast<uint8_t>(0));
+		std::ranges::fill(easyflash_ram, static_cast<uint8_t>(0));
 	}
 
 	update_bank_mapping();

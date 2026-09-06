@@ -1,26 +1,31 @@
 // lib64 by Zac Walker
 //
-// A small two-pass 6502 assembler. Pass 1 assigns label addresses and instruction
-// sizes; pass 2 resolves symbols and emits machine code. Instruction encoding is
-// driven by reversing the opcode table in opcodes.cpp: (mnemonic, addressing
-// mode) -> opcode byte.
+// A two-pass 6502 assembler built on the opcode table in opcodes.cpp.
+// Pre-pass resolves constant equates (so zero-page equates select 2-byte
+// zero-page addressing), pass 1 collects labels and freezes instruction sizes,
+// and pass 2 emits machine code, segments and source-line mappings.
 
-#include "assembler.h"
+#include "lib64/assembler.h"
 #include "opcodes.h"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace lib64;
 
 namespace
 {
-	enum
+	enum addr_mode_idx
 	{
 		AM_IMP,
 		AM_ACC,
@@ -56,6 +61,27 @@ namespace
 		return -1;
 	}
 
+	int mode_size(const int mode, const std::string_view mnemonic)
+	{
+		switch (mode)
+		{
+		case AM_IMP: return mnemonic == "BRK" ? 2 : 1;
+		case AM_ACC: return 1;
+		case AM_IMM:
+		case AM_ZP:
+		case AM_ZPX:
+		case AM_ZPY:
+		case AM_INDX:
+		case AM_INDY:
+		case AM_REL: return 2;
+		case AM_ABS:
+		case AM_ABSX:
+		case AM_ABSY:
+		case AM_IND: return 3;
+		default: return 1;
+		}
+	}
+
 	struct mnemonic_ops
 	{
 		int op[AM_COUNT];
@@ -74,7 +100,7 @@ namespace
 			for (int b = 0; b < 256; ++b)
 			{
 				const std::string name = opcodes[b].name;
-				if (name == "UNDEFINED") continue;
+				if (name == "UNDEFINED" || name == "JAM") continue;
 				const int m = mode_index(opcodes[b].addressing_mode);
 				if (m < 0) continue;
 				int& slot = t[name].op[m];
@@ -85,501 +111,1515 @@ namespace
 		return table;
 	}
 
-	std::string to_upper(std::string s)
+	enum class dir_kind
 	{
-		for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-		return s;
-	}
+		none,
+		org,
+		equ,
+		byte,
+		word,
+		text,
+		asciiz,
+		fill,
+		incbin,
+		include,
+	};
 
-	void trim(std::string& s)
+	std::string to_upper(std::string_view s)
 	{
-		const auto a = s.find_first_not_of(" \t\r\n");
-		if (a == std::string::npos)
-		{
-			s.clear();
-			return;
-		}
-		const auto b = s.find_last_not_of(" \t\r\n");
-		s = s.substr(a, b - a + 1);
-	}
-
-	std::string no_spaces(const std::string& s)
-	{
-		std::string r;
-		for (const char c : s)
-			if (c != ' ' && c != '\t') r.push_back(c);
+		std::string r(s);
+		for (char& c : r) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
 		return r;
 	}
 
-	bool iends(const std::string& s, const char* suffix)
+	std::string_view trim_sv(std::string_view s)
 	{
-		const std::string u = to_upper(s);
-		const std::string v = to_upper(suffix);
-		return u.size() >= v.size() && u.compare(u.size() - v.size(), v.size(), v) == 0;
+		const auto a = s.find_first_not_of(" \t\r\n");
+		if (a == std::string_view::npos) return {};
+		const auto b = s.find_last_not_of(" \t\r\n");
+		return s.substr(a, b - a + 1);
 	}
 
-	std::string strip_comment(const std::string& s)
+	bool is_ident_start(const char c)
 	{
-		bool in_quote = false;
+		return std::isalpha(static_cast<unsigned char>(c)) || c == '_';
+	}
+
+	bool is_ident_char(const char c)
+	{
+		return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+	}
+
+	dir_kind directive_of(std::string_view word)
+	{
+		if (!word.empty() && (word.front() == '.' || word.front() == '!')) word.remove_prefix(1);
+		const std::string u = to_upper(word);
+		if (u == "ORG") return dir_kind::org;
+		if (u == "EQU") return dir_kind::equ;
+		if (u == "BYTE" || u == "BYT" || u == "DB" || u == "DFB") return dir_kind::byte;
+		if (u == "WORD" || u == "DW") return dir_kind::word;
+		if (u == "TEXT" || u == "ASC" || u == "ASCII") return dir_kind::text;
+		if (u == "ASCIIZ") return dir_kind::asciiz;
+		if (u == "FILL" || u == "DS" || u == "RES") return dir_kind::fill;
+		if (u == "INCBIN" || u == "BINARY") return dir_kind::incbin;
+		if (u == "INCLUDE") return dir_kind::include;
+		return dir_kind::none;
+	}
+
+	bool is_reserved_word(const std::string_view word)
+	{
+		if (directive_of(word) != dir_kind::none) return true;
+		return mnemonic_table().find(to_upper(word)) != mnemonic_table().end();
+	}
+
+	std::string strip_comment(const std::string_view s)
+	{
+		char quote = 0;
 		for (size_t i = 0; i < s.size(); ++i)
 		{
-			if (s[i] == '"') in_quote = !in_quote;
-			else if (!in_quote && s[i] == '\'' && i + 2 < s.size() && s[i + 2] == '\'') i += 2; // 'c' literal
-			else if (s[i] == ';' && !in_quote) return s.substr(0, i);
+			const char ch = s[i];
+			if (quote)
+			{
+				if (ch == quote) quote = 0;
+			}
+			else if (ch == '"' || ch == '\'')
+			{
+				quote = ch;
+			}
+			else if (ch == ';')
+			{
+				return std::string(s.substr(0, i));
+			}
 		}
-		return s;
+		return std::string(s);
 	}
 
-	// A 6502 address space is 64K, so no source file can legitimately emit more.
-	constexpr size_t max_output = 0x10000;
-
-	struct asm_ctx
+	// Decode one UTF-8 code point at s[pos], advancing pos.
+	bool next_codepoint(const std::string_view s, size_t& pos, uint32_t& cp)
 	{
-		std::unordered_map<std::string, int> symbols;
-		assembler_result r;
-		uint16_t addr = 0xC000;
-		uint16_t origin = 0xC000;
-		size_t emitted = 0;
-		bool wrapped = false;
-		bool started = false;
-		bool final = false;
-		int line = 0;
-
-		bool fail(const std::string& msg)
+		if (pos >= s.size()) return false;
+		const auto b0 = static_cast<uint8_t>(s[pos]);
+		if (b0 < 0x80)
 		{
-			r.ok = false;
-			r.error = msg;
-			r.error_line = line;
-			return false;
-		}
-
-		bool emit(uint8_t b)
-		{
-			if (wrapped) return fail("address wrapped past $FFFF");
-			if (emitted >= max_output) return fail("program exceeds 64K of output");
-			if (final) r.bytes.push_back(b);
-			if (!started)
-			{
-				origin = addr;
-				started = true;
-			}
-			++emitted;
-			if (addr == 0xFFFF) wrapped = true;
-			addr = static_cast<uint16_t>(addr + 1);
+			cp = b0;
+			++pos;
 			return true;
 		}
-	};
-
-	// Parse a whole numeric token in the given base. The token must be consumed
-	// entirely, so "$1G" or "12abc" are errors rather than silent truncations.
-	bool parse_number(const std::string& t, const size_t offset, const int base, int& out)
-	{
-		const char* first = t.c_str() + offset;
-		const char* last = t.c_str() + t.size();
-		if (first >= last) return false;
-		unsigned long value = 0;
-		const auto res = std::from_chars(first, last, value, base);
-		if (res.ec != std::errc{} || res.ptr != last) return false;
-		if (value > 0xFFFF) return false;
-		out = static_cast<int>(value);
+		if ((b0 & 0xE0) == 0xC0 && pos + 1 < s.size())
+		{
+			cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[pos + 1]) & 0x3Fu);
+			pos += 2;
+			return true;
+		}
+		if ((b0 & 0xF0) == 0xE0 && pos + 2 < s.size())
+		{
+			cp = ((b0 & 0x0Fu) << 12) | ((static_cast<uint8_t>(s[pos + 1]) & 0x3Fu) << 6) |
+			     (static_cast<uint8_t>(s[pos + 2]) & 0x3Fu);
+			pos += 3;
+			return true;
+		}
+		if ((b0 & 0xF8) == 0xF0 && pos + 3 < s.size())
+		{
+			cp = ((b0 & 0x07u) << 18) | ((static_cast<uint8_t>(s[pos + 1]) & 0x3Fu) << 12) |
+			     ((static_cast<uint8_t>(s[pos + 2]) & 0x3Fu) << 6) | (static_cast<uint8_t>(s[pos + 3]) & 0x3Fu);
+			pos += 4;
+			return true;
+		}
+		cp = b0;
+		++pos;
 		return true;
 	}
 
-	int parse_term(asm_ctx& c, std::string t, bool& ok, bool& symbolic)
+	// Store text the way it is typed on a C64 in its default mode: lower-case ASCII
+	// becomes unshifted (upper-case) PETSCII, plus the few C64 symbols outside ASCII.
+	bool codepoint_to_petscii(const uint32_t cp, uint8_t& out)
 	{
-		trim(t);
-		if (t.empty())
+		if (cp >= 'a' && cp <= 'z')
 		{
-			ok = false;
-			return 0;
+			out = static_cast<uint8_t>(cp - 0x20);
+			return true;
 		}
-		if (t == "*")
+		switch (cp)
 		{
-			symbolic = true;
-			return c.addr;
+		case 0x00A3: out = 0x5C; return true; // £
+		case 0x2191: out = 0x5E; return true; // ↑
+		case 0x2190: out = 0x5F; return true; // ←
+		case 0x03C0: out = 0xFF; return true; // π
+		default: break;
 		}
-
-		const char f = t[0];
-		int value = 0;
-		if (f == '$')
+		if (cp <= 0xFF)
 		{
-			if (!parse_number(t, 1, 16, value)) ok = false;
-			return value;
+			out = static_cast<uint8_t>(cp);
+			return true;
 		}
-		if (f == '%')
-		{
-			if (!parse_number(t, 1, 2, value)) ok = false;
-			return value;
-		}
-		if (f == '\'')
-		{
-			// 'c' or the unterminated 'c form.
-			if (t.size() == 2 || (t.size() == 3 && t[2] == '\'')) return static_cast<unsigned char>(t[1]);
-			ok = false;
-			return 0;
-		}
-		if (std::isdigit(static_cast<unsigned char>(f)))
-		{
-			if (!parse_number(t, 0, 10, value)) ok = false;
-			return value;
-		}
-
-		// Symbol / equate reference.
-		symbolic = true;
-		const auto it = c.symbols.find(to_upper(t));
-		if (it != c.symbols.end()) return it->second;
-		if (c.final) ok = false; // undefined symbol is only an error in the final pass
-		return 0;
+		return false;
 	}
 
-	int parse_expr(asm_ctx& c, std::string e, bool& ok, bool& symbolic)
+	bool encode_petscii_string(const std::string_view text, std::vector<uint8_t>& out, std::string& err)
 	{
-		trim(e);
-		ok = true;
-		symbolic = false;
-		if (e.empty())
+		size_t pos = 0;
+		uint32_t cp = 0;
+		while (next_codepoint(text, pos, cp))
 		{
-			ok = false;
-			return 0;
-		}
-
-		char hilo = 0;
-		if (e[0] == '<' || e[0] == '>')
-		{
-			hilo = e[0];
-			e = e.substr(1);
-			trim(e);
-		}
-		if (e.empty())
-		{
-			ok = false;
-			return 0;
-		}
-
-		// Left-to-right chain of +/- separated terms. A sign in the leading position
-		// belongs to the term itself, and 'c' literals are skipped over.
-		int value = 0;
-		char pending = '+';
-		size_t start = 0;
-		for (size_t i = 0;; ++i)
-		{
-			if (i < e.size() && e[i] == '\'')
+			uint8_t b = 0;
+			if (!codepoint_to_petscii(cp, b))
 			{
-				i += (i + 2 < e.size() && e[i + 2] == '\'') ? 2 : 1;
-				continue;
+				err = "character has no PETSCII code";
+				return false;
 			}
-			const bool at_end = i >= e.size();
-			if (!at_end && !((e[i] == '+' || e[i] == '-') && i > start)) continue;
-
-			bool term_ok = true;
-			const int term = parse_term(c, e.substr(start, i - start), term_ok, symbolic);
-			if (!term_ok) ok = false;
-			value = pending == '+' ? value + term : value - term;
-			if (at_end) break;
-			pending = e[i];
-			start = i + 1;
+			out.push_back(b);
 		}
-
-		if (hilo == '<') value &= 0xFF;
-		else if (hilo == '>') value = (value >> 8) & 0xFF;
-		return value & 0xFFFF;
+		return true;
 	}
 
-	enum class opclass
+	// Returns inner text for "string" (or multi-character 'string'); nullopt for single 'c' or non-strings.
+	std::optional<std::string_view> string_literal(std::string_view item)
 	{
-		empty,
-		acc,
-		imm,
-		indx,
-		indy,
-		ind,
-		idxx,
-		idxy,
-		direct
+		item = trim_sv(item);
+		if (item.size() >= 2 && item.front() == '"' && item.back() == '"') return item.substr(1, item.size() - 2);
+		if (item.size() >= 2 && item.front() == '\'' && item.back() == '\'')
+		{
+			const std::string_view inner = item.substr(1, item.size() - 2);
+			size_t pos = 0;
+			uint32_t cp = 0;
+			int count = 0;
+			while (next_codepoint(inner, pos, cp)) ++count;
+			if (count >= 2) return inner;
+		}
+		return std::nullopt;
+	}
+
+	std::vector<std::string> split_list(const std::string_view text)
+	{
+		std::vector<std::string> items;
+		size_t start = 0;
+		char quote = 0;
+		int depth = 0;
+		for (size_t i = 0; i < text.size(); ++i)
+		{
+			const char ch = text[i];
+			if (quote)
+			{
+				if (ch == quote) quote = 0;
+			}
+			else if (ch == '"' || ch == '\'')
+			{
+				quote = ch;
+			}
+			else if (ch == '(')
+			{
+				++depth;
+			}
+			else if (ch == ')' && depth > 0)
+			{
+				--depth;
+			}
+			else if (ch == ',' && depth == 0)
+			{
+				items.emplace_back(trim_sv(text.substr(start, i - start)));
+				start = i + 1;
+			}
+		}
+		items.emplace_back(trim_sv(text.substr(start)));
+		return items;
+	}
+
+	constexpr size_t max_output = 0x10000;
+	constexpr size_t max_errors = 64;
+	constexpr int max_include_depth = 16;
+
+	struct source_line
+	{
+		std::string file;
+		int line_num = 0;
+		std::string trimmed;
+		bool label_col = false;
 	};
 
-	struct operand
+	struct parsed_line
 	{
-		opclass cls;
+		std::string label;
+		std::string mnemonic;
+		dir_kind directive = dir_kind::none;
+		std::string operand;
+		std::string parse_error;
+	};
+
+	parsed_line parse_line(const std::string_view text, const bool label_col)
+	{
+		parsed_line r;
+		if (text.empty()) return r;
+
+		// Origin: * = expr
+		if (text[0] == '*')
+		{
+			size_t p = 1;
+			while (p < text.size() && (text[p] == ' ' || text[p] == '\t')) ++p;
+			if (p < text.size() && text[p] == '=')
+			{
+				r.directive = dir_kind::org;
+				r.operand = std::string(trim_sv(text.substr(p + 1)));
+				return r;
+			}
+			r.parse_error = "expected '=' after '*'";
+			return r;
+		}
+
+		// Equates: NAME = expr  or  NAME[:] [.!]EQU expr
+		if (is_ident_start(text[0]))
+		{
+			size_t p = 1;
+			while (p < text.size() && is_ident_char(text[p])) ++p;
+			size_t q = p;
+			while (q < text.size() && (text[q] == ' ' || text[q] == '\t')) ++q;
+			if (q < text.size() && text[q] == '=' && (q + 1 >= text.size() || text[q + 1] != '='))
+			{
+				r.directive = dir_kind::equ;
+				r.label = to_upper(text.substr(0, p));
+				r.operand = std::string(trim_sv(text.substr(q + 1)));
+				return r;
+			}
+			size_t after_colon = p;
+			if (after_colon < text.size() && text[after_colon] == ':') ++after_colon;
+			if (after_colon < text.size() && (text[after_colon] == ' ' || text[after_colon] == '\t'))
+			{
+				size_t kw_start = after_colon;
+				while (kw_start < text.size() && (text[kw_start] == ' ' || text[kw_start] == '\t')) ++kw_start;
+				size_t kw_end = kw_start;
+				while (kw_end < text.size() && text[kw_end] != ' ' && text[kw_end] != '\t') ++kw_end;
+				if (kw_end > kw_start && directive_of(text.substr(kw_start, kw_end - kw_start)) == dir_kind::equ)
+				{
+					r.directive = dir_kind::equ;
+					r.label = to_upper(text.substr(0, p));
+					r.operand = std::string(trim_sv(text.substr(kw_end)));
+					return r;
+				}
+			}
+		}
+
+		std::string_view remaining = text;
+		if (is_ident_start(remaining[0]))
+		{
+			size_t p = 1;
+			while (p < remaining.size() && is_ident_char(remaining[p])) ++p;
+			if (p < remaining.size() && remaining[p] == ':')
+			{
+				r.label = to_upper(remaining.substr(0, p));
+				remaining = trim_sv(remaining.substr(p + 1));
+			}
+			else if (label_col && (p == remaining.size() || remaining[p] == ' ' || remaining[p] == '\t'))
+			{
+				const std::string_view word = remaining.substr(0, p);
+				if (!is_reserved_word(word))
+				{
+					r.label = to_upper(word);
+					remaining = trim_sv(remaining.substr(p));
+				}
+			}
+		}
+
+		if (remaining.empty()) return r;
+
+		const size_t sp = remaining.find_first_of(" \t");
+		const std::string_view first = sp == std::string_view::npos ? remaining : remaining.substr(0, sp);
+		const std::string_view operand = sp == std::string_view::npos ? std::string_view{}
+		                                                              : trim_sv(remaining.substr(sp + 1));
+
+		const dir_kind dir = directive_of(first);
+		if (dir != dir_kind::none)
+		{
+			r.directive = dir;
+			r.operand = std::string(operand);
+			return r;
+		}
+		if (first[0] == '.' || first[0] == '!')
+		{
+			r.parse_error = "unknown directive '" + std::string(first) + "'";
+			return r;
+		}
+
+		const std::string mnem = to_upper(first);
+		if (mnemonic_table().find(mnem) == mnemonic_table().end())
+		{
+			r.parse_error = "unknown instruction '" + std::string(first) + "'";
+			return r;
+		}
+		r.mnemonic = mnem;
+		r.operand = std::string(operand);
+		return r;
+	}
+
+	struct sym_entry
+	{
+		int64_t value = 0;
+		bool is_equate = false;
+		int line = 0;
+		std::string file;
+	};
+
+	struct eval_result
+	{
+		bool ok = true;
+		bool resolved = true;
+		int64_t value = 0;
+		std::string unresolved;
+		std::string error;
+	};
+
+	// Recursive-descent expression evaluator:
+	//   leading < or > applies to the entire expression (standard 6502 #<label+1)
+	//   precedence: () -> unary (+ - ~ < >) -> * / % -> + - -> << >> -> & -> ^ -> |
+	class expr_parser
+	{
+	public:
+		expr_parser(const std::string_view text, const std::unordered_map<std::string, sym_entry>& syms,
+		            const std::optional<int64_t> line_addr, const bool strict) :
+			_s(trim_sv(text)), _syms(syms), _line_addr(line_addr), _strict(strict)
+		{
+		}
+
+		eval_result run()
+		{
+			if (_s.empty()) return fail("missing value");
+
+			char byte_sel = 0;
+			skip_space();
+			if (_pos < _s.size() && (_s[_pos] == '<' || _s[_pos] == '>'))
+			{
+				byte_sel = _s[_pos++];
+			}
+
+			eval_result r = parse_or();
+			if (!r.ok) return r;
+			skip_space();
+			if (_pos < _s.size()) return fail("invalid expression '" + std::string(_s) + "'");
+
+			if (!r.resolved)
+			{
+				if (_strict) return fail("undefined symbol '" + r.unresolved + "'");
+				return r;
+			}
+			if (byte_sel == '<') r.value &= 0xFF;
+			else if (byte_sel == '>') r.value = (r.value >> 8) & 0xFF;
+			return r;
+		}
+
+	private:
+		void skip_space()
+		{
+			while (_pos < _s.size() && (_s[_pos] == ' ' || _s[_pos] == '\t')) ++_pos;
+		}
+
+		eval_result fail(std::string msg)
+		{
+			eval_result r;
+			r.ok = false;
+			r.resolved = false;
+			r.error = std::move(msg);
+			return r;
+		}
+
+		eval_result unresolved(std::string name)
+		{
+			eval_result r;
+			r.ok = true;
+			r.resolved = false;
+			r.unresolved = std::move(name);
+			return r;
+		}
+
+		eval_result parse_or()
+		{
+			auto lhs = parse_xor();
+			while (lhs.ok)
+			{
+				skip_space();
+				if (_pos >= _s.size() || _s[_pos] != '|') break;
+				++_pos;
+				auto rhs = parse_xor();
+				if (!rhs.ok) return rhs;
+				if (!lhs.resolved || !rhs.resolved)
+				{
+					lhs.resolved = false;
+					if (lhs.unresolved.empty()) lhs.unresolved = rhs.unresolved;
+				}
+				else lhs.value |= rhs.value;
+			}
+			return lhs;
+		}
+
+		eval_result parse_xor()
+		{
+			auto lhs = parse_and();
+			while (lhs.ok)
+			{
+				skip_space();
+				if (_pos >= _s.size() || _s[_pos] != '^') break;
+				++_pos;
+				auto rhs = parse_and();
+				if (!rhs.ok) return rhs;
+				if (!lhs.resolved || !rhs.resolved)
+				{
+					lhs.resolved = false;
+					if (lhs.unresolved.empty()) lhs.unresolved = rhs.unresolved;
+				}
+				else lhs.value ^= rhs.value;
+			}
+			return lhs;
+		}
+
+		eval_result parse_and()
+		{
+			auto lhs = parse_shift();
+			while (lhs.ok)
+			{
+				skip_space();
+				if (_pos >= _s.size() || _s[_pos] != '&') break;
+				++_pos;
+				auto rhs = parse_shift();
+				if (!rhs.ok) return rhs;
+				if (!lhs.resolved || !rhs.resolved)
+				{
+					lhs.resolved = false;
+					if (lhs.unresolved.empty()) lhs.unresolved = rhs.unresolved;
+				}
+				else lhs.value &= rhs.value;
+			}
+			return lhs;
+		}
+
+		eval_result parse_shift()
+		{
+			auto lhs = parse_sum();
+			while (lhs.ok)
+			{
+				skip_space();
+				if (_pos + 1 >= _s.size()) break;
+				const bool shl = _s[_pos] == '<' && _s[_pos + 1] == '<';
+				const bool shr = _s[_pos] == '>' && _s[_pos + 1] == '>';
+				if (!shl && !shr) break;
+				_pos += 2;
+				auto rhs = parse_sum();
+				if (!rhs.ok) return rhs;
+				if (!lhs.resolved || !rhs.resolved)
+				{
+					lhs.resolved = false;
+					if (lhs.unresolved.empty()) lhs.unresolved = rhs.unresolved;
+				}
+				else if (rhs.value < 0 || rhs.value >= 63)
+				{
+					return fail("shift count out of range");
+				}
+				else
+				{
+					lhs.value = shl ? (lhs.value << rhs.value) : (lhs.value >> rhs.value);
+				}
+			}
+			return lhs;
+		}
+
+		eval_result parse_sum()
+		{
+			auto lhs = parse_product();
+			while (lhs.ok)
+			{
+				skip_space();
+				if (_pos >= _s.size() || (_s[_pos] != '+' && _s[_pos] != '-')) break;
+				const char op = _s[_pos++];
+				auto rhs = parse_product();
+				if (!rhs.ok) return rhs;
+				if (!lhs.resolved || !rhs.resolved)
+				{
+					lhs.resolved = false;
+					if (lhs.unresolved.empty()) lhs.unresolved = rhs.unresolved;
+				}
+				else
+				{
+					lhs.value = op == '+' ? (lhs.value + rhs.value) : (lhs.value - rhs.value);
+				}
+			}
+			return lhs;
+		}
+
+		eval_result parse_product()
+		{
+			auto lhs = parse_primary();
+			while (lhs.ok)
+			{
+				skip_space();
+				if (_pos >= _s.size() || (_s[_pos] != '*' && _s[_pos] != '/' && _s[_pos] != '%')) break;
+				const char op = _s[_pos++];
+				auto rhs = parse_primary();
+				if (!rhs.ok) return rhs;
+				if (!lhs.resolved || !rhs.resolved)
+				{
+					lhs.resolved = false;
+					if (lhs.unresolved.empty()) lhs.unresolved = rhs.unresolved;
+				}
+				else if (op == '*')
+				{
+					lhs.value *= rhs.value;
+				}
+				else if (rhs.value == 0)
+				{
+					return fail("division by zero");
+				}
+				else if (op == '/')
+				{
+					lhs.value /= rhs.value;
+				}
+				else
+				{
+					lhs.value %= rhs.value;
+				}
+			}
+			return lhs;
+		}
+
+		eval_result parse_primary()
+		{
+			skip_space();
+			if (_pos >= _s.size()) return fail("unexpected end of expression");
+
+			const char ch = _s[_pos];
+			if (ch == '+')
+			{
+				++_pos;
+				return parse_primary();
+			}
+			if (ch == '-')
+			{
+				++_pos;
+				auto v = parse_primary();
+				if (v.ok && v.resolved) v.value = -v.value;
+				return v;
+			}
+			if (ch == '~')
+			{
+				++_pos;
+				auto v = parse_primary();
+				if (v.ok && v.resolved) v.value = ~v.value;
+				return v;
+			}
+			if (ch == '<' || ch == '>')
+			{
+				++_pos;
+				auto v = parse_primary();
+				if (v.ok && v.resolved) v.value = ch == '<' ? (v.value & 0xFF) : ((v.value >> 8) & 0xFF);
+				return v;
+			}
+			if (ch == '(')
+			{
+				++_pos;
+				auto v = parse_or();
+				if (!v.ok) return v;
+				skip_space();
+				if (_pos >= _s.size() || _s[_pos] != ')') return fail("missing closing ')'");
+				++_pos;
+				return v;
+			}
+			if (ch == '*')
+			{
+				++_pos;
+				if (!_line_addr) return unresolved("*");
+				eval_result r;
+				r.value = *_line_addr;
+				return r;
+			}
+			if (ch == '\'')
+			{
+				++_pos;
+				uint32_t cp = 0;
+				if (!next_codepoint(_s, _pos, cp)) return fail("empty character literal");
+				if (_pos >= _s.size() || _s[_pos] != '\'') return fail("unterminated character literal");
+				++_pos;
+				uint8_t b = 0;
+				if (!codepoint_to_petscii(cp, b)) return fail("character has no PETSCII code");
+				eval_result r;
+				r.value = b;
+				return r;
+			}
+			if (ch == '$')
+			{
+				++_pos;
+				const size_t start = _pos;
+				while (_pos < _s.size() && std::isxdigit(static_cast<unsigned char>(_s[_pos]))) ++_pos;
+				if (_pos == start || (_pos < _s.size() && (is_ident_char(_s[_pos]) || _s[_pos] == '$')))
+					return fail("invalid hexadecimal number");
+				return parse_uint(_s.substr(start, _pos - start), 16);
+			}
+			if (ch == '0' && _pos + 1 < _s.size() && (_s[_pos + 1] == 'x' || _s[_pos + 1] == 'X'))
+			{
+				_pos += 2;
+				const size_t start = _pos;
+				while (_pos < _s.size() && std::isxdigit(static_cast<unsigned char>(_s[_pos]))) ++_pos;
+				if (_pos == start || (_pos < _s.size() && (is_ident_char(_s[_pos]) || _s[_pos] == '$')))
+					return fail("invalid hexadecimal number");
+				return parse_uint(_s.substr(start, _pos - start), 16);
+			}
+			if (ch == '%')
+			{
+				++_pos;
+				const size_t start = _pos;
+				while (_pos < _s.size() && (_s[_pos] == '0' || _s[_pos] == '1')) ++_pos;
+				if (_pos == start || (_pos < _s.size() && (is_ident_char(_s[_pos]) || _s[_pos] == '$')))
+					return fail("invalid binary number");
+				return parse_uint(_s.substr(start, _pos - start), 2);
+			}
+			if (std::isdigit(static_cast<unsigned char>(ch)))
+			{
+				const size_t start = _pos;
+				while (_pos < _s.size() && std::isdigit(static_cast<unsigned char>(_s[_pos]))) ++_pos;
+				if (_pos < _s.size() && (is_ident_char(_s[_pos]) || _s[_pos] == '$'))
+					return fail("invalid decimal number");
+				return parse_uint(_s.substr(start, _pos - start), 10);
+			}
+			if (is_ident_start(ch))
+			{
+				const size_t start = _pos;
+				++_pos;
+				while (_pos < _s.size() && is_ident_char(_s[_pos])) ++_pos;
+				const std::string_view raw = _s.substr(start, _pos - start);
+				const auto it = _syms.find(to_upper(raw));
+				if (it != _syms.end())
+				{
+					eval_result r;
+					r.value = it->second.value;
+					return r;
+				}
+				return unresolved(std::string(raw));
+			}
+			return fail("invalid expression '" + std::string(_s) + "'");
+		}
+
+		eval_result parse_uint(const std::string_view digits, const int base)
+		{
+			unsigned long long v = 0;
+			const auto res = std::from_chars(digits.data(), digits.data() + digits.size(), v, base);
+			if (res.ec != std::errc{} || res.ptr != digits.data() + digits.size() || v > 0xFFFFFFFFULL)
+				return fail("number out of range");
+			eval_result r;
+			r.value = static_cast<int64_t>(v);
+			return r;
+		}
+
+		std::string_view _s;
+		size_t _pos = 0;
+		const std::unordered_map<std::string, sym_entry>& _syms;
+		std::optional<int64_t> _line_addr;
+		bool _strict = false;
+	};
+
+	// Find index of matching ')' for '(' at start, respecting quotes; npos if unmatched.
+	size_t match_paren(const std::string_view s, const size_t start)
+	{
+		int depth = 0;
+		char quote = 0;
+		for (size_t i = start; i < s.size(); ++i)
+		{
+			const char ch = s[i];
+			if (quote)
+			{
+				if (ch == quote) quote = 0;
+			}
+			else if (ch == '"' || ch == '\'')
+			{
+				quote = ch;
+			}
+			else if (ch == '(')
+			{
+				++depth;
+			}
+			else if (ch == ')')
+			{
+				--depth;
+				if (depth == 0) return i;
+			}
+		}
+		return std::string_view::npos;
+	}
+
+	// Find a trailing ",X" or ",Y" at top-level parentheses depth 0.
+	bool split_trailing_index(const std::string_view s, std::string_view& base, char& reg)
+	{
+		int depth = 0;
+		char quote = 0;
+		size_t comma = std::string_view::npos;
+		for (size_t i = 0; i < s.size(); ++i)
+		{
+			const char ch = s[i];
+			if (quote)
+			{
+				if (ch == quote) quote = 0;
+			}
+			else if (ch == '"' || ch == '\'')
+			{
+				quote = ch;
+			}
+			else if (ch == '(')
+			{
+				++depth;
+			}
+			else if (ch == ')' && depth > 0)
+			{
+				--depth;
+			}
+			else if (ch == ',' && depth == 0)
+			{
+				comma = i;
+			}
+		}
+		if (comma == std::string_view::npos) return false;
+		const std::string_view tail = trim_sv(s.substr(comma + 1));
+		if (tail.size() == 1 && (tail[0] == 'X' || tail[0] == 'x' || tail[0] == 'Y' || tail[0] == 'y'))
+		{
+			base = trim_sv(s.substr(0, comma));
+			reg = static_cast<char>(std::toupper(static_cast<unsigned char>(tail[0])));
+			return true;
+		}
+		return false;
+	}
+
+	struct classified_operand
+	{
+		int mode = -1;
 		std::string expr;
 	};
 
-	operand classify(const std::string& o)
+	classified_operand classify_operand(const std::string_view operand, const mnemonic_ops& ops,
+	                                    const std::unordered_map<std::string, sym_entry>& syms, const int64_t line_addr)
 	{
-		if (o.empty()) return {opclass::empty, ""};
-		if (to_upper(o) == "A") return {opclass::acc, ""};
-		if (o[0] == '#') return {opclass::imm, o.substr(1)};
-		if (o[0] == '(')
+		const auto has = [&](const int m)
 		{
-			if (o.size() >= 4 && iends(o, ",X)")) return {opclass::indx, o.substr(1, o.size() - 4)};
-			if (o.size() >= 4 && iends(o, "),Y")) return {opclass::indy, o.substr(1, o.size() - 4)};
-			if (o.size() >= 2 && o.back() == ')') return {opclass::ind, o.substr(1, o.size() - 2)};
+			return ops.op[m] >= 0;
+		};
+		const std::string_view op = trim_sv(operand);
+
+		if (op.empty())
+		{
+			if (has(AM_IMP)) return {AM_IMP, {}};
+			if (has(AM_ACC)) return {AM_ACC, {}};
+			return {-1, {}};
 		}
-		if (o.size() >= 3 && iends(o, ",X")) return {opclass::idxx, o.substr(0, o.size() - 2)};
-		if (o.size() >= 3 && iends(o, ",Y")) return {opclass::idxy, o.substr(0, o.size() - 2)};
-		return {opclass::direct, o};
+		if ((op == "A" || op == "a") && has(AM_ACC)) return {AM_ACC, {}};
+		if (op[0] == '#') return {AM_IMM, std::string(trim_sv(op.substr(1)))};
+		if (has(AM_REL)) return {AM_REL, std::string(op)};
+
+		if (op[0] == '(')
+		{
+			const size_t close = match_paren(op, 0);
+			if (close != std::string_view::npos)
+			{
+				const std::string_view inside = trim_sv(op.substr(1, close - 1));
+				const std::string_view after = trim_sv(op.substr(close + 1));
+				if (after.empty())
+				{
+					std::string_view base;
+					char reg = 0;
+					if (split_trailing_index(inside, base, reg) && reg == 'X' && has(AM_INDX))
+						return {AM_INDX, std::string(base)};
+					if (has(AM_IND)) return {AM_IND, std::string(inside)};
+				}
+				else if (after[0] == ',')
+				{
+					const std::string_view tail = trim_sv(after.substr(1));
+					if (tail.size() == 1 && (tail[0] == 'Y' || tail[0] == 'y') && has(AM_INDY))
+						return {AM_INDY, std::string(inside)};
+				}
+			}
+		}
+
+		std::string_view base;
+		char reg = 0;
+		if (split_trailing_index(op, base, reg))
+		{
+			const int zp = reg == 'X' ? AM_ZPX : AM_ZPY;
+			const int abs = reg == 'X' ? AM_ABSX : AM_ABSY;
+			const auto ev = expr_parser(base, syms, line_addr, false).run();
+			if (ev.ok && ev.resolved && ev.value >= 0 && ev.value <= 0xFF && has(zp)) return {zp, std::string(base)};
+			return {abs, std::string(base)};
+		}
+
+		const auto ev = expr_parser(op, syms, line_addr, false).run();
+		if (ev.ok && ev.resolved && ev.value >= 0 && ev.value <= 0xFF && has(AM_ZP)) return {AM_ZP, std::string(op)};
+		return {AM_ABS, std::string(op)};
 	}
 
-	bool encode_instruction(asm_ctx& c, const std::string& mnemonic, const std::string& operand_text)
+	struct asm_ctx
 	{
-		const std::string m = to_upper(mnemonic);
-		const auto it = mnemonic_table().find(m);
-		if (it == mnemonic_table().end()) return c.fail("unknown instruction '" + mnemonic + "'");
-		const mnemonic_ops& ops = it->second;
-		const auto has = [&](int mode)
-		{
-			return ops.op[mode] >= 0;
-		};
+		const assembler_options* options = nullptr;
+		std::unordered_map<std::string, sym_entry> symbols;
+		std::vector<std::string> symbol_order;
+		std::unordered_map<std::string, std::vector<uint8_t>> bin_cache;
+		assembler_result r;
 
-		const operand od = classify(no_spaces(operand_text));
-		bool ok = true, symbolic = false;
-		int value = 0;
-		int mode = -1;
+		int64_t addr = 0xC000;
+		uint16_t origin = 0xC000;
+		bool started = false;
+		bool final = false;
+		size_t emitted = 0;
 
-		const auto expr = [&]
+		void record_error(const std::string& file, const int line, const std::string& msg)
 		{
-			value = parse_expr(c, od.expr, ok, symbolic);
-		};
-
-		switch (od.cls)
-		{
-		case opclass::empty:
-			if (has(AM_IMP)) mode = AM_IMP;
-			else if (has(AM_ACC)) mode = AM_ACC;
-			else return c.fail(m + " requires an operand");
-			break;
-		case opclass::acc:
-			if (has(AM_ACC)) mode = AM_ACC;
-			else return c.fail(m + " has no accumulator mode");
-			break;
-			// clang-format off
-		case opclass::imm: expr(); mode = AM_IMM; break;
-		case opclass::indx: expr(); mode = AM_INDX; break;
-		case opclass::indy: expr(); mode = AM_INDY; break;
-		case opclass::ind: expr(); mode = AM_IND; break;
-		// clang-format on
-		case opclass::idxx:
-			expr();
-			mode = (!symbolic && value <= 0xFF && has(AM_ZPX)) ? AM_ZPX : AM_ABSX;
-			break;
-		case opclass::idxy:
-			expr();
-			mode = (!symbolic && value <= 0xFF && has(AM_ZPY)) ? AM_ZPY : AM_ABSY;
-			break;
-		case opclass::direct:
-			expr();
-			if (has(AM_REL)) mode = AM_REL;
-			else if (!symbolic && value <= 0xFF && has(AM_ZP)) mode = AM_ZP;
-			else mode = AM_ABS;
-			break;
+			if (r.errors.size() >= max_errors) return;
+			r.errors.push_back({line, file, msg});
+			if (r.error.empty())
+			{
+				r.error = msg;
+				r.error_line = line;
+			}
 		}
 
-		if (!ok) return c.fail("bad expression in operand");
-		if (mode < 0 || !has(mode)) return c.fail(m + " has no matching addressing mode");
-
-		if (!c.emit(static_cast<uint8_t>(ops.op[mode]))) return false;
-		switch (mode)
+		bool define_symbol(const std::string& name, const int64_t value, const bool is_equate, const std::string& file,
+		                   const int line)
 		{
-		case AM_IMP:
-			// BRK is two bytes: the 6502 pushes PC+2, so the byte after $00 is skipped.
-			if (m == "BRK" && !c.emit(0)) return false;
-			break;
-		case AM_ACC: break;
-		case AM_IMM:
-		case AM_ZP:
-		case AM_ZPX:
-		case AM_ZPY:
-		case AM_INDX:
-		case AM_INDY:
-			if (!c.emit(static_cast<uint8_t>(value & 0xFF))) return false;
-			break;
-		case AM_ABS:
-		case AM_ABSX:
-		case AM_ABSY:
-		case AM_IND:
-			if (!c.emit(static_cast<uint8_t>(value & 0xFF))) return false;
-			if (!c.emit(static_cast<uint8_t>((value >> 8) & 0xFF))) return false;
-			break;
-		case AM_REL:
-		{
-			const int next = c.addr + 1; // address of the following instruction
-			const int off = value - next;
-			if (c.final && (off < -128 || off > 127)) return c.fail("branch target out of range");
-			if (!c.emit(static_cast<uint8_t>(off & 0xFF))) return false;
-			break;
-		}
-		default: break;
-		}
-		return true;
-	}
-
-	bool set_origin(asm_ctx& c, int v)
-	{
-		const auto n = static_cast<uint16_t>(v & 0xFFFF);
-		if (!c.started)
-		{
-			c.addr = n;
+			if (symbols.find(name) != symbols.end())
+			{
+				record_error(file, line, "duplicate symbol '" + name + "'");
+				return false;
+			}
+			symbols.emplace(name, sym_entry{value, is_equate, line, file});
+			symbol_order.push_back(name);
 			return true;
 		}
-		if (n < c.addr) return c.fail(".org moves backwards");
-		while (c.addr < n)
-		{
-			if (!c.emit(0)) return false; // zero-fill the gap
-		}
-		return true;
-	}
 
-	bool emit_list(asm_ctx& c, const std::string& rest, bool word)
-	{
-		size_t start = 0;
-		while (start <= rest.size())
+		const std::vector<uint8_t>* load_binary(const std::string& name, const std::string& file, const int line)
 		{
-			const size_t comma = rest.find(',', start);
-			std::string tok = rest.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-			trim(tok);
-			if (!tok.empty())
+			if (const auto it = bin_cache.find(name); it != bin_cache.end()) return &it->second;
+			if (!options || !options->read_file)
 			{
-				bool ok = true, symbolic = false;
-				const int v = parse_expr(c, tok, ok, symbolic);
-				if (!ok) return c.fail("bad value in data directive");
-				if (!c.emit(static_cast<uint8_t>(v & 0xFF))) return false;
-				if (word && !c.emit(static_cast<uint8_t>((v >> 8) & 0xFF))) return false;
+				record_error(file, line, "INCBIN unavailable: no file reader configured for '" + name + "'");
+				return nullptr;
 			}
-			if (comma == std::string::npos) break;
-			start = comma + 1;
-		}
-		return true;
-	}
-
-	bool emit_text(asm_ctx& c, std::string rest)
-	{
-		trim(rest);
-		if (rest.size() < 2 || rest.front() != '"' || rest.back() != '"')
-			return c.fail(".text expects a quoted string");
-		for (size_t i = 1; i + 1 < rest.size(); ++i)
-			if (!c.emit(static_cast<uint8_t>(rest[i]))) return false;
-		return true;
-	}
-
-	bool encode_directive(asm_ctx& c, const std::string& line)
-	{
-		if (line[0] == '*')
-		{
-			const size_t eq = line.find('=');
-			if (eq == std::string::npos) return c.fail("expected '=' after '*'");
-			bool ok = true, symbolic = false;
-			const int v = parse_expr(c, line.substr(eq + 1), ok, symbolic);
-			if (!ok) return c.fail("bad origin expression");
-			return set_origin(c, v);
-		}
-
-		const size_t sp = line.find_first_of(" \t");
-		const std::string kw = to_upper(sp == std::string::npos ? line : line.substr(0, sp));
-		std::string rest = sp == std::string::npos ? "" : line.substr(sp + 1);
-		trim(rest);
-
-		if (kw == ".ORG")
-		{
-			bool ok = true, symbolic = false;
-			const int v = parse_expr(c, rest, ok, symbolic);
-			if (!ok) return c.fail("bad .org expression");
-			return set_origin(c, v);
-		}
-		if (kw == ".BYTE" || kw == ".DB") return emit_list(c, rest, false);
-		if (kw == ".WORD" || kw == ".DW") return emit_list(c, rest, true);
-		if (kw == ".TEXT" || kw == ".ASC") return emit_text(c, rest);
-		return c.fail("unknown directive '" + kw + "'");
-	}
-
-	bool run_pass(asm_ctx& c, const std::vector<std::string>& lines, bool final)
-	{
-		c.addr = 0xC000;
-		c.origin = 0xC000;
-		c.emitted = 0;
-		c.wrapped = false;
-		c.started = false;
-		c.final = final;
-
-		for (size_t i = 0; i < lines.size(); ++i)
-		{
-			c.line = static_cast<int>(i) + 1;
-			std::string s = strip_comment(lines[i]);
-			trim(s);
-			if (s.empty()) continue;
-
-			// Leading label "name:".
+			auto data = options->read_file(name);
+			if (!data)
 			{
-				size_t p = 0;
-				while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '_')) ++p;
-				if (p > 0 && p < s.size() && s[p] == ':')
+				record_error(file, line, "file not found: '" + name + "'");
+				return nullptr;
+			}
+			auto [it, _] = bin_cache.emplace(name, std::move(*data));
+			return &it->second;
+		}
+
+		bool set_origin(const int64_t target, const std::string& file, const int line)
+		{
+			if (target < 0 || target > 0xFFFF)
+			{
+				record_error(file, line, "origin address out of range ($0000-$FFFF)");
+				return false;
+			}
+			if (!started)
+			{
+				addr = target;
+				return true;
+			}
+			if (target < addr)
+			{
+				record_error(file, line, "ORG cannot move backwards after emitting code or data");
+				return false;
+			}
+			if (final)
+			{
+				// Pad contiguous output with zeroes while leaving segments distinct.
+				const size_t gap = static_cast<size_t>(target - addr);
+				if (emitted + gap > max_output)
 				{
-					const std::string name = to_upper(s.substr(0, p));
-					if (!final)
+					record_error(file, line, "program exceeds 64K of output");
+					return false;
+				}
+				r.bytes.insert(r.bytes.end(), gap, 0);
+				emitted += gap;
+			}
+			addr = target;
+			return true;
+		}
+
+		bool emit(const uint8_t b, const std::string& file, const int line)
+		{
+			if (addr < 0 || addr > 0xFFFF)
+			{
+				record_error(file, line, "address wrapped past $FFFF");
+				return false;
+			}
+			if (!started)
+			{
+				origin = static_cast<uint16_t>(addr);
+				started = true;
+			}
+			if (emitted >= max_output)
+			{
+				record_error(file, line, "program exceeds 64K of output");
+				return false;
+			}
+			if (final)
+			{
+				r.bytes.push_back(b);
+				if (r.segments.empty() || static_cast<int64_t>(r.segments.back().origin) +
+				                                  static_cast<int64_t>(r.segments.back().bytes.size()) !=
+				                              addr)
+				{
+					r.segments.push_back({static_cast<uint16_t>(addr), {}});
+				}
+				r.segments.back().bytes.push_back(b);
+			}
+			++emitted;
+			++addr;
+			return true;
+		}
+	};
+
+	void expand_source(asm_ctx& ctx, const std::string_view source, const std::string& filename,
+	                   std::vector<source_line>& out, std::vector<std::string>& stack)
+	{
+		if (static_cast<int>(stack.size()) > max_include_depth)
+		{
+			ctx.record_error(filename, 1, "INCLUDE depth exceeded");
+			return;
+		}
+		stack.push_back(filename);
+
+		int line_num = 1;
+		size_t pos = 0;
+		while (pos <= source.size())
+		{
+			const size_t nl = source.find('\n', pos);
+			std::string_view raw = nl == std::string_view::npos ? source.substr(pos) : source.substr(pos, nl - pos);
+			if (!raw.empty() && raw.back() == '\r') raw.remove_suffix(1);
+
+			const std::string code = strip_comment(raw);
+			const std::string_view trimmed = trim_sv(code);
+			const bool label_col = !code.empty() && is_ident_start(code[0]);
+
+			if (!trimmed.empty())
+			{
+				const parsed_line p = parse_line(trimmed, label_col);
+				if (p.directive == dir_kind::include)
+				{
+					const auto lit = string_literal(p.operand);
+					const std::string inc_name(lit ? *lit : trim_sv(p.operand));
+					if (inc_name.empty())
 					{
-						if (c.symbols.count(name)) return c.fail("duplicate label '" + name + "'");
-						c.symbols[name] = c.addr;
+						ctx.record_error(filename, line_num, "INCLUDE requires a filename");
 					}
-					s = s.substr(p + 1);
-					trim(s);
-					if (s.empty()) continue;
+					else if (std::find(stack.begin(), stack.end(), inc_name) != stack.end())
+					{
+						ctx.record_error(filename, line_num, "circular INCLUDE '" + inc_name + "'");
+					}
+					else if (!ctx.options || !ctx.options->read_file)
+					{
+						ctx.record_error(filename, line_num,
+						                 "INCLUDE unavailable: no file reader configured for '" + inc_name + "'");
+					}
+					else if (const auto data = ctx.options->read_file(inc_name))
+					{
+						const std::string inc_text(reinterpret_cast<const char*>(data->data()), data->size());
+						expand_source(ctx, inc_text, inc_name, out, stack);
+					}
+					else
+					{
+						ctx.record_error(filename, line_num, "included file not found: '" + inc_name + "'");
+					}
 				}
-			}
-
-			// Equate "name = expr" (not '*=' and not '==').
-			{
-				size_t p = 0;
-				while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '_')) ++p;
-				size_t q = p;
-				while (q < s.size() && (s[q] == ' ' || s[q] == '\t')) ++q;
-				if (p > 0 && q < s.size() && s[q] == '=' && (q + 1 >= s.size() || s[q + 1] != '='))
+				else
 				{
-					bool ok = true, symbolic = false;
-					const int v = parse_expr(c, s.substr(q + 1), ok, symbolic);
-					if (!ok) return c.fail(final ? "unresolved symbol in equate" : "bad equate value");
-					// Update on both passes: an equate that forward-references a label
-					// is only correct once pass 2 has the real address.
-					c.symbols[to_upper(s.substr(0, p))] = v;
-					continue;
+					out.push_back({filename, line_num, std::string(trimmed), label_col});
 				}
 			}
 
-			if (s[0] == '.' || s[0] == '*')
+			if (nl == std::string_view::npos) break;
+			pos = nl + 1;
+			++line_num;
+		}
+		stack.pop_back();
+	}
+
+	bool eval_data_bytes(asm_ctx& ctx, const parsed_line& p, const int64_t line_addr, const bool strict,
+	                     const std::string& file, const int line, std::vector<uint8_t>& out)
+	{
+		if (p.operand.empty())
+		{
+			ctx.record_error(file, line, "data directive requires at least one operand");
+			return false;
+		}
+		const auto items = split_list(p.operand);
+		for (const auto& item : items)
+		{
+			if (item.empty())
 			{
-				if (!encode_directive(c, s)) return false;
+				ctx.record_error(file, line, "empty operand in data directive");
+				return false;
+			}
+			if (const auto text = string_literal(item))
+			{
+				std::string err;
+				if (!encode_petscii_string(*text, out, err))
+				{
+					ctx.record_error(file, line, err);
+					return false;
+				}
 				continue;
 			}
-
-			const size_t sp = s.find_first_of(" \t");
-			const std::string mnemonic = sp == std::string::npos ? s : s.substr(0, sp);
-			std::string operand = sp == std::string::npos ? "" : s.substr(sp + 1);
-			trim(operand);
-			if (!encode_instruction(c, mnemonic, operand)) return false;
+			const auto ev = expr_parser(item, ctx.symbols, line_addr, strict).run();
+			if (!ev.ok)
+			{
+				ctx.record_error(file, line, ev.error);
+				return false;
+			}
+			if (!ev.resolved)
+			{
+				out.push_back(0);
+			}
+			else if (ev.value < -128 || ev.value > 0xFF)
+			{
+				ctx.record_error(file, line, "value " + std::to_string(ev.value) + " does not fit in a byte");
+				return false;
+			}
+			else
+			{
+				out.push_back(static_cast<uint8_t>(ev.value & 0xFF));
+			}
 		}
-
-		c.r.origin = c.origin;
+		if (p.directive == dir_kind::asciiz) out.push_back(0);
 		return true;
 	}
+} // namespace
+
+assembler_result lib64::assemble(const std::string_view source, const assembler_options& options)
+{
+	asm_ctx ctx;
+	ctx.options = &options;
+
+	std::vector<source_line> lines;
+	std::vector<std::string> include_stack;
+	expand_source(ctx, source, options.filename, lines, include_stack);
+	if (!ctx.r.errors.empty()) return ctx.r;
+
+	std::vector<parsed_line> parsed(lines.size());
+	for (size_t i = 0; i < lines.size(); ++i) parsed[i] = parse_line(lines[i].trimmed, lines[i].label_col);
+
+	// Pre-pass: resolve constant equates (iterated to a fixpoint so chained constants
+	// defined in any order are ready before Pass 1 sizes zero-page instructions).
+	std::unordered_set<size_t> resolved_equates;
+	std::unordered_set<std::string> seen_equate_names;
+	std::unordered_set<std::string> duplicate_equate_names;
+	for (const auto& p : parsed)
+	{
+		if (p.directive != dir_kind::equ || p.label.empty()) continue;
+		if (!seen_equate_names.insert(p.label).second) duplicate_equate_names.insert(p.label);
+	}
+	bool progress = true;
+	while (progress)
+	{
+		progress = false;
+		for (size_t i = 0; i < lines.size(); ++i)
+		{
+			if (resolved_equates.count(i)) continue;
+			const auto& p = parsed[i];
+			if (p.directive != dir_kind::equ || p.label.empty() || duplicate_equate_names.count(p.label)) continue;
+			const auto ev = expr_parser(p.operand, ctx.symbols, std::nullopt, false).run();
+			if (ev.ok && ev.resolved)
+			{
+				ctx.define_symbol(p.label, ev.value, true, lines[i].file, lines[i].line_num);
+				resolved_equates.insert(i);
+				progress = true;
+			}
+		}
+	}
+
+	// Pass 1: assign label addresses, resolve remaining equates, freeze addressing modes.
+	std::vector<int> line_modes(lines.size(), -1);
+	std::vector<std::string> line_exprs(lines.size());
+	std::vector<size_t> deferred_equates;
+	ctx.addr = 0xC000;
+	ctx.origin = 0xC000;
+	ctx.started = false;
+	ctx.final = false;
+	ctx.emitted = 0;
+
+	for (size_t i = 0; i < lines.size(); ++i)
+	{
+		const auto& ln = lines[i];
+		const auto& p = parsed[i];
+		if (!p.parse_error.empty())
+		{
+			ctx.record_error(ln.file, ln.line_num, p.parse_error);
+			continue;
+		}
+
+		const int64_t line_addr = ctx.addr;
+
+		if (p.directive == dir_kind::equ)
+		{
+			if (resolved_equates.count(i)) continue;
+			if (p.label.empty())
+			{
+				ctx.record_error(ln.file, ln.line_num, "EQU requires a symbol name");
+				continue;
+			}
+			const auto ev = expr_parser(p.operand, ctx.symbols, line_addr, false).run();
+			if (!ev.ok)
+			{
+				ctx.record_error(ln.file, ln.line_num, ev.error);
+				continue;
+			}
+			if (ev.resolved)
+			{
+				ctx.define_symbol(p.label, ev.value, true, ln.file, ln.line_num);
+				resolved_equates.insert(i);
+			}
+			else
+			{
+				deferred_equates.push_back(i);
+			}
+			continue;
+		}
+
+		if (!p.label.empty())
+		{
+			if (line_addr < 0 || line_addr > 0xFFFF)
+				ctx.record_error(ln.file, ln.line_num, "label address out of range");
+			else ctx.define_symbol(p.label, line_addr, false, ln.file, ln.line_num);
+		}
+
+		if (p.directive != dir_kind::none)
+		{
+			switch (p.directive)
+			{
+			case dir_kind::org:
+			{
+				const auto ev = expr_parser(p.operand, ctx.symbols, line_addr, true).run();
+				if (!ev.ok) ctx.record_error(ln.file, ln.line_num, ev.error);
+				else ctx.set_origin(ev.value, ln.file, ln.line_num);
+				break;
+			}
+			case dir_kind::byte:
+			case dir_kind::text:
+			case dir_kind::asciiz:
+			{
+				std::vector<uint8_t> tmp;
+				if (eval_data_bytes(ctx, p, line_addr, false, ln.file, ln.line_num, tmp))
+				{
+					for (size_t k = 0; k < tmp.size(); ++k)
+						if (!ctx.emit(0, ln.file, ln.line_num)) break;
+				}
+				break;
+			}
+			case dir_kind::word:
+			{
+				if (p.operand.empty())
+				{
+					ctx.record_error(ln.file, ln.line_num, "WORD requires at least one operand");
+					break;
+				}
+				const auto items = split_list(p.operand);
+				for (const auto& item : items)
+				{
+					if (item.empty())
+					{
+						ctx.record_error(ln.file, ln.line_num, "empty operand in WORD directive");
+						break;
+					}
+					if (!ctx.emit(0, ln.file, ln.line_num) || !ctx.emit(0, ln.file, ln.line_num)) break;
+				}
+				break;
+			}
+			case dir_kind::fill:
+			{
+				const auto items = split_list(p.operand);
+				if (items.empty() || items[0].empty() || items.size() > 2)
+				{
+					ctx.record_error(ln.file, ln.line_num, "FILL expects count [, value]");
+					break;
+				}
+				const auto cnt = expr_parser(items[0], ctx.symbols, line_addr, true).run();
+				if (!cnt.ok)
+				{
+					ctx.record_error(ln.file, ln.line_num, cnt.error);
+					break;
+				}
+				if (cnt.value < 0 || cnt.value > static_cast<int64_t>(max_output))
+				{
+					ctx.record_error(ln.file, ln.line_num, "FILL count out of range");
+					break;
+				}
+				for (int64_t k = 0; k < cnt.value; ++k)
+					if (!ctx.emit(0, ln.file, ln.line_num)) break;
+				break;
+			}
+			case dir_kind::incbin:
+			{
+				const auto lit = string_literal(p.operand);
+				const std::string name(lit ? *lit : trim_sv(p.operand));
+				if (const auto* data = ctx.load_binary(name, ln.file, ln.line_num))
+				{
+					for (size_t k = 0; k < data->size(); ++k)
+						if (!ctx.emit(0, ln.file, ln.line_num)) break;
+				}
+				break;
+			}
+			default: break;
+			}
+			continue;
+		}
+
+		if (!p.mnemonic.empty())
+		{
+			const auto& ops = mnemonic_table().at(p.mnemonic);
+			const auto cls = classify_operand(p.operand, ops, ctx.symbols, line_addr);
+			if (cls.mode < 0 || ops.op[cls.mode] < 0)
+			{
+				ctx.record_error(ln.file, ln.line_num, p.mnemonic + " has no matching addressing mode");
+				continue;
+			}
+			line_modes[i] = cls.mode;
+			line_exprs[i] = cls.expr;
+			const int size = mode_size(cls.mode, p.mnemonic);
+			for (int k = 0; k < size; ++k)
+				if (!ctx.emit(0, ln.file, ln.line_num)) break;
+		}
+	}
+
+	// Resolve forward-referenced equates now that all labels are known.
+	progress = true;
+	while (progress && !deferred_equates.empty())
+	{
+		progress = false;
+		for (auto it = deferred_equates.begin(); it != deferred_equates.end();)
+		{
+			const size_t idx = *it;
+			const auto ev = expr_parser(parsed[idx].operand, ctx.symbols, std::nullopt, false).run();
+			if (ev.ok && ev.resolved)
+			{
+				ctx.define_symbol(parsed[idx].label, ev.value, true, lines[idx].file, lines[idx].line_num);
+				it = deferred_equates.erase(it);
+				progress = true;
+			}
+			else
+			{
+				++it;
+			}
+		}
+	}
+	for (const size_t idx : deferred_equates)
+	{
+		const auto ev = expr_parser(parsed[idx].operand, ctx.symbols, std::nullopt, true).run();
+		ctx.record_error(lines[idx].file, lines[idx].line_num, ev.ok ? "unresolved equate" : ev.error);
+	}
+
+	if (!ctx.r.errors.empty()) return ctx.r;
+
+	// Pass 2: emit bytes, segments and source-line map using frozen addressing modes.
+	ctx.addr = 0xC000;
+	ctx.origin = 0xC000;
+	ctx.started = false;
+	ctx.final = true;
+	ctx.emitted = 0;
+	ctx.r.bytes.clear();
+	ctx.r.segments.clear();
+	ctx.r.source_map.clear();
+
+	for (size_t i = 0; i < lines.size(); ++i)
+	{
+		const auto& ln = lines[i];
+		const auto& p = parsed[i];
+		const int64_t line_addr = ctx.addr;
+		const size_t emitted_before = ctx.emitted;
+
+		if (p.directive != dir_kind::none)
+		{
+			switch (p.directive)
+			{
+			case dir_kind::org:
+			{
+				const auto ev = expr_parser(p.operand, ctx.symbols, line_addr, true).run();
+				if (!ev.ok) ctx.record_error(ln.file, ln.line_num, ev.error);
+				else ctx.set_origin(ev.value, ln.file, ln.line_num);
+				break;
+			}
+			case dir_kind::equ: break;
+			case dir_kind::byte:
+			case dir_kind::text:
+			case dir_kind::asciiz:
+			{
+				std::vector<uint8_t> data;
+				if (eval_data_bytes(ctx, p, line_addr, true, ln.file, ln.line_num, data))
+				{
+					for (const uint8_t b : data)
+						if (!ctx.emit(b, ln.file, ln.line_num)) break;
+				}
+				break;
+			}
+			case dir_kind::word:
+			{
+				for (const auto& item : split_list(p.operand))
+				{
+					const auto ev = expr_parser(item, ctx.symbols, line_addr, true).run();
+					if (!ev.ok)
+					{
+						ctx.record_error(ln.file, ln.line_num, ev.error);
+						ctx.emit(0, ln.file, ln.line_num);
+						ctx.emit(0, ln.file, ln.line_num);
+						continue;
+					}
+					if (ev.value < -0x8000 || ev.value > 0xFFFF)
+					{
+						ctx.record_error(ln.file, ln.line_num,
+						                 "value " + std::to_string(ev.value) + " does not fit in a word");
+						ctx.emit(0, ln.file, ln.line_num);
+						ctx.emit(0, ln.file, ln.line_num);
+						continue;
+					}
+					ctx.emit(static_cast<uint8_t>(ev.value & 0xFF), ln.file, ln.line_num);
+					ctx.emit(static_cast<uint8_t>((ev.value >> 8) & 0xFF), ln.file, ln.line_num);
+				}
+				break;
+			}
+			case dir_kind::fill:
+			{
+				const auto items = split_list(p.operand);
+				const auto cnt = expr_parser(items[0], ctx.symbols, line_addr, true).run();
+				uint8_t fill_byte = 0;
+				if (items.size() == 2)
+				{
+					const auto val = expr_parser(items[1], ctx.symbols, line_addr, true).run();
+					if (!val.ok) ctx.record_error(ln.file, ln.line_num, val.error);
+					else if (val.value < -128 || val.value > 0xFF)
+						ctx.record_error(ln.file, ln.line_num, "FILL value does not fit in a byte");
+					else fill_byte = static_cast<uint8_t>(val.value & 0xFF);
+				}
+				for (int64_t k = 0; cnt.ok && k < cnt.value; ++k)
+					if (!ctx.emit(fill_byte, ln.file, ln.line_num)) break;
+				break;
+			}
+			case dir_kind::incbin:
+			{
+				const auto lit = string_literal(p.operand);
+				const std::string name(lit ? *lit : trim_sv(p.operand));
+				if (const auto* data = ctx.load_binary(name, ln.file, ln.line_num))
+				{
+					for (const uint8_t b : *data)
+						if (!ctx.emit(b, ln.file, ln.line_num)) break;
+				}
+				break;
+			}
+			default: break;
+			}
+		}
+		else if (!p.mnemonic.empty())
+		{
+			const int mode = line_modes[i];
+			const auto& ops = mnemonic_table().at(p.mnemonic);
+			const int size = mode_size(mode, p.mnemonic);
+			ctx.emit(static_cast<uint8_t>(ops.op[mode]), ln.file, ln.line_num);
+
+			if (mode == AM_IMP)
+			{
+				if (p.mnemonic == "BRK") ctx.emit(0, ln.file, ln.line_num);
+			}
+			else if (mode != AM_ACC)
+			{
+				const auto ev = expr_parser(line_exprs[i], ctx.symbols, line_addr, true).run();
+				if (!ev.ok)
+				{
+					ctx.record_error(ln.file, ln.line_num, ev.error);
+					for (int k = 1; k < size; ++k) ctx.emit(0, ln.file, ln.line_num);
+				}
+				else if (mode == AM_REL)
+				{
+					const int64_t off = ev.value - (ctx.addr + 1);
+					if (off < -128 || off > 127)
+					{
+						ctx.record_error(ln.file, ln.line_num,
+						                 "branch target out of range (" + std::to_string(off) + " bytes)");
+						ctx.emit(0, ln.file, ln.line_num);
+					}
+					else ctx.emit(static_cast<uint8_t>(off & 0xFF), ln.file, ln.line_num);
+				}
+				else if (size == 2)
+				{
+					const int64_t lo = mode == AM_IMM ? -128 : 0;
+					if (ev.value < lo || ev.value > 0xFF)
+					{
+						ctx.record_error(ln.file, ln.line_num,
+						                 "value " + std::to_string(ev.value) + " does not fit in a byte");
+						ctx.emit(0, ln.file, ln.line_num);
+					}
+					else ctx.emit(static_cast<uint8_t>(ev.value & 0xFF), ln.file, ln.line_num);
+				}
+				else
+				{
+					if (ev.value < 0 || ev.value > 0xFFFF)
+					{
+						ctx.record_error(ln.file, ln.line_num,
+						                 "address " + std::to_string(ev.value) + " is outside $0000-$FFFF");
+						ctx.emit(0, ln.file, ln.line_num);
+						ctx.emit(0, ln.file, ln.line_num);
+					}
+					else
+					{
+						ctx.emit(static_cast<uint8_t>(ev.value & 0xFF), ln.file, ln.line_num);
+						ctx.emit(static_cast<uint8_t>((ev.value >> 8) & 0xFF), ln.file, ln.line_num);
+					}
+				}
+			}
+		}
+
+		const size_t produced = ctx.emitted - emitted_before;
+		if (produced > 0 && p.directive != dir_kind::org)
+		{
+			ctx.r.source_map.push_back({static_cast<uint16_t>(line_addr),
+			                            static_cast<uint16_t>(std::min<size_t>(produced, 0xFFFF)), ln.line_num,
+			                            ln.file});
+		}
+	}
+
+	ctx.r.origin = ctx.origin;
+	ctx.r.symbols.reserve(ctx.symbol_order.size());
+	for (const auto& name : ctx.symbol_order)
+	{
+		const auto& sym = ctx.symbols.at(name);
+		ctx.r.symbols.push_back({name, static_cast<uint16_t>(sym.value & 0xFFFF), sym.is_equate, sym.line, sym.file});
+	}
+	ctx.r.ok = ctx.r.errors.empty();
+	return ctx.r;
 }
 
-assembler_result lib64::assemble(const std::string_view source)
+std::vector<uint8_t> lib64::make_prg(const uint16_t origin, const std::span<const uint8_t> bytes, const bool basic_stub)
 {
-	std::vector<std::string> lines;
-	std::string current;
-	for (const char ch : source)
+	std::vector<uint8_t> prg;
+	if (basic_stub && origin >= 0x0810)
 	{
-		if (ch == '\n')
-		{
-			lines.push_back(current);
-			current.clear();
-		}
-		else if (ch != '\r') current.push_back(ch);
-	}
-	lines.push_back(current);
+		// Tokenized "10 SYS <origin>" at $0801, padded with zeroes up to origin.
+		const std::string addr_str = std::to_string(origin);
+		const uint16_t next_ptr = static_cast<uint16_t>(0x0801 + 4 + 2 + addr_str.size() + 1);
+		std::vector<uint8_t> stub;
+		stub.push_back(static_cast<uint8_t>(next_ptr & 0xFF));
+		stub.push_back(static_cast<uint8_t>((next_ptr >> 8) & 0xFF));
+		stub.push_back(10);   // line number 10 (lo)
+		stub.push_back(0);    // line number 10 (hi)
+		stub.push_back(0x9E); // SYS token
+		stub.push_back(' ');
+		for (const char c : addr_str) stub.push_back(static_cast<uint8_t>(c));
+		stub.push_back(0x00); // end of line
+		stub.push_back(0x00); // end of program
+		stub.push_back(0x00);
 
-	asm_ctx c;
-	if (!run_pass(c, lines, false)) return c.r; // pass 1: labels + sizes
-	c.r.bytes.clear();
-	if (!run_pass(c, lines, true)) return c.r; // pass 2: emit code
-	c.r.ok = true;
-	return c.r;
+		const size_t pad_to = static_cast<size_t>(origin - 0x0801);
+		if (stub.size() <= pad_to)
+		{
+			prg.reserve(2 + pad_to + bytes.size());
+			prg.push_back(0x01);
+			prg.push_back(0x08);
+			prg.insert(prg.end(), stub.begin(), stub.end());
+			prg.insert(prg.end(), pad_to - stub.size(), 0x00);
+			prg.insert(prg.end(), bytes.begin(), bytes.end());
+			return prg;
+		}
+	}
+
+	prg.reserve(2 + bytes.size());
+	prg.push_back(static_cast<uint8_t>(origin & 0xFF));
+	prg.push_back(static_cast<uint8_t>((origin >> 8) & 0xFF));
+	prg.insert(prg.end(), bytes.begin(), bytes.end());
+	return prg;
 }

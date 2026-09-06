@@ -300,6 +300,8 @@ namespace lib64
 	{
 	public:
 		sid_chip();
+		sid_chip(const sid_chip& other);
+		sid_chip& operator=(const sid_chip& other);
 
 		void set_chip_model(sid_model model);
 		sid_model chip_model() const { return model; }
@@ -340,6 +342,7 @@ namespace lib64
 			int64_t cycle;
 		};
 
+		void rebind_voices();
 		void apply_register_write(uint8_t offset, uint8_t value);
 		void age_bus_value(int n);
 		void voice_sync(bool sync);

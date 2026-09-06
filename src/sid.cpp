@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <numbers>
 
 using namespace lib64;
 
@@ -552,7 +553,7 @@ void envelope_generator::write_sustain_release(uint8_t v)
 
 namespace
 {
-	constexpr double pi = 3.14159265358979323846;
+	constexpr double pi = std::numbers::pi;
 }
 
 double sid_filter::cutoff_hz(const bool is_6581, const int fc)
@@ -820,17 +821,50 @@ bool sid_resampler::decimated(float& out)
 // SID chip
 // ===========================================================================
 
-sid_chip::sid_chip() : filter(true)
+void sid_chip::rebind_voices()
 {
-	sid_init_tables();
-
 	voices[0].wave.set_other(&voices[2].wave, &voices[1].wave);
 	voices[1].wave.set_other(&voices[0].wave, &voices[2].wave);
 	voices[2].wave.set_other(&voices[1].wave, &voices[0].wave);
+}
+
+sid_chip::sid_chip() : filter(true)
+{
+	sid_init_tables();
+	rebind_voices();
 
 	set_chip_model(sid_model::mos6581);
 	set_sampling_parameters(985248, 44100);
 	reset();
+}
+
+sid_chip::sid_chip(const sid_chip& other) :
+	audio_cycle(other.audio_cycle), voices{other.voices[0], other.voices[1], other.voices[2]}, filter(other.filter),
+	ext_filter(other.ext_filter), resampler(other.resampler), model(other.model), model_ttl(other.model_ttl),
+	bus_value(other.bus_value), bus_value_ttl(other.bus_value_ttl), next_voice_sync(other.next_voice_sync),
+	clock_frequency(other.clock_frequency), sampling_frequency(other.sampling_frequency), write_queue(other.write_queue)
+{
+	rebind_voices();
+}
+
+sid_chip& sid_chip::operator=(const sid_chip& other)
+{
+	if (this == &other) return *this;
+	audio_cycle = other.audio_cycle;
+	for (int i = 0; i < 3; ++i) voices[i] = other.voices[i];
+	filter = other.filter;
+	ext_filter = other.ext_filter;
+	resampler = other.resampler;
+	model = other.model;
+	model_ttl = other.model_ttl;
+	bus_value = other.bus_value;
+	bus_value_ttl = other.bus_value_ttl;
+	next_voice_sync = other.next_voice_sync;
+	clock_frequency = other.clock_frequency;
+	sampling_frequency = other.sampling_frequency;
+	write_queue = other.write_queue;
+	rebind_voices();
+	return *this;
 }
 
 void sid_chip::set_chip_model(const sid_model m)

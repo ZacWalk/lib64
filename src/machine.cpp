@@ -20,11 +20,18 @@
 #include "lib64/keyboard.h"
 #include "lib64/media.h"
 #include "machine_state.h"
+#include "opcodes.h"
 
 using namespace lib64;
 
-// What lib64::machine holds: the machine's state, and the key changes queued
-// for the next exec(), which are the host's input rather than chip state.
+struct machine_snapshot::impl
+{
+	machine_state state;
+};
+
+// What lib64::machine holds: the machine's state, debugger/profiler hooks, and
+// the key changes queued for the next exec(), which are host state rather than
+// chip state.
 struct machine::impl
 {
 	struct queued_key
@@ -40,7 +47,10 @@ struct machine::impl
 	static constexpr uint8_t restore_row = 0xFF; // a queued RESTORE press, not a matrix key
 
 	machine_state state;
+	debug_controller dbg;
 	std::vector<queued_key> key_queue;
+
+	void sync_debugger_ptr() noexcept { state.debugger = dbg.needs_debug_exec() ? &dbg : nullptr; }
 
 	void set_key(int row, int col, bool pressed);
 	void clear_keys();
@@ -49,6 +59,120 @@ struct machine::impl
 	void flush_keys();
 	void apply_queued_keys();
 };
+
+void debug_controller::rebuild_masks() noexcept
+{
+	bp_bits.fill(0);
+	has_breakpoints = false;
+	for (const auto& bp : breakpoints)
+	{
+		if (!bp.enabled) continue;
+		bp_bits[bp.address >> 3] |= static_cast<uint8_t>(1u << (bp.address & 7));
+		has_breakpoints = true;
+	}
+
+	std::memset(wp_read_pages, 0, sizeof(wp_read_pages));
+	std::memset(wp_write_pages, 0, sizeof(wp_write_pages));
+	has_read_watch = false;
+	has_write_watch = false;
+	for (const auto& wp : watchpoints)
+	{
+		if (!wp.enabled) continue;
+		const uint32_t first_page = wp.start >> 8;
+		const uint32_t last_page = wp.end >> 8;
+		if (wp.kind & watch_kind::read)
+		{
+			has_read_watch = true;
+			for (uint32_t p = first_page; p <= last_page; ++p) wp_read_pages[p >> 6] |= (uint64_t{1} << (p & 63));
+		}
+		if (wp.kind & (watch_kind::write | watch_kind::change))
+		{
+			has_write_watch = true;
+			for (uint32_t p = first_page; p <= last_page; ++p) wp_write_pages[p >> 6] |= (uint64_t{1} << (p & 63));
+		}
+	}
+}
+
+void debug_controller::on_read(const machine_state* s, const uint16_t addr, const uint8_t value) noexcept
+{
+	if (imm_addr == static_cast<int32_t>(addr)) return;
+	const uint32_t page = addr >> 8;
+	if ((wp_read_pages[page >> 6] & (uint64_t{1} << (page & 63))) == 0) return;
+
+	for (auto& wp : watchpoints)
+	{
+		if (!wp.enabled || (wp.kind & watch_kind::read) == 0) continue;
+		if (addr < wp.start || addr > wp.end) continue;
+		if (wp.match_value && *wp.match_value != value) continue;
+		++wp.hits;
+		if (!wp_triggered)
+		{
+			wp_triggered = true;
+			pending_event = {stop_reason::watchpoint,
+			                 wp.id,
+			                 current_pc,
+			                 addr,
+			                 value,
+			                 value,
+			                 false,
+			                 static_cast<uint16_t>(s->vic.raster_line),
+			                 s->clock_ticks};
+		}
+	}
+}
+
+void debug_controller::on_write(const machine_state* s, const uint16_t addr, const uint8_t old_val,
+                                const uint8_t new_val) noexcept
+{
+	const uint32_t page = addr >> 8;
+	if ((wp_write_pages[page >> 6] & (uint64_t{1} << (page & 63))) == 0) return;
+
+	for (auto& wp : watchpoints)
+	{
+		if (!wp.enabled) continue;
+		if (addr < wp.start || addr > wp.end) continue;
+		const bool match_write = (wp.kind & watch_kind::write) != 0;
+		const bool match_change = (wp.kind & watch_kind::change) != 0 && old_val != new_val;
+		if (!match_write && !match_change) continue;
+		if (wp.match_value && *wp.match_value != new_val) continue;
+		++wp.hits;
+		if (!wp_triggered)
+		{
+			wp_triggered = true;
+			pending_event = {stop_reason::watchpoint,
+			                 wp.id,
+			                 current_pc,
+			                 addr,
+			                 old_val,
+			                 new_val,
+			                 true,
+			                 static_cast<uint16_t>(s->vic.raster_line),
+			                 s->clock_ticks};
+		}
+	}
+}
+
+void debug_controller::record_trace(const machine_state* s, const uint16_t pc) noexcept
+{
+	if (trace_ring.empty()) return;
+	trace_entry& e = trace_ring[trace_head];
+	e.pc = pc;
+	e.bytes[0] = debug_peek(s, pc);
+	e.bytes[1] = debug_peek(s, static_cast<uint16_t>(pc + 1));
+	e.bytes[2] = debug_peek(s, static_cast<uint16_t>(pc + 2));
+	const int len = opcodes[e.bytes[0]].length;
+	e.length = static_cast<uint8_t>(len > 0 ? len : 1);
+	e.a = s->cpu.a;
+	e.x = s->cpu.x;
+	e.y = s->cpu.y;
+	e.sp = s->cpu.sp;
+	e.status = s->cpu.status;
+	e.raster = static_cast<uint16_t>(s->vic.raster_line);
+	e.cycles = s->clock_ticks;
+
+	trace_head = (trace_head + 1) % trace_ring.size();
+	if (trace_count < trace_ring.size()) ++trace_count;
+}
 
 machine_state& detail::machine_access::state(machine& m) noexcept
 {
@@ -121,12 +245,13 @@ void machine_state::reset()
 
 	// The 6502 loads PC from the reset vector and comes up with interrupts
 	// masked; the kernal reset routine sets everything else up from there.
-	cpu.pc = static_cast<uint16_t>(ram_read(0xFFFC)) | (static_cast<uint16_t>(ram_read(0xFFFD)) << 8);
+	cpu.pc = static_cast<uint16_t>(ram_read_fetch(0xFFFC)) | (static_cast<uint16_t>(ram_read_fetch(0xFFFD)) << 8);
 	cpu.a = 0;
 	cpu.x = 0;
 	cpu.y = 0;
 	cpu.sp = 0xFD;
 	cpu.status = FLAG_CONSTANT | FLAG_INTERRUPT;
+	cpu_halted = false;
 }
 
 void machine_state::update_memory_map()
@@ -201,7 +326,7 @@ void machine_state::update_memory_map()
 	}
 }
 
-uint8_t machine_state::ram_read(const uint16_t address)
+uint8_t machine_state::ram_read_fetch(const uint16_t address)
 {
 	if (raw_ram) return RAM[address]; // bare 6502 + flat RAM (CPU test vectors)
 
@@ -254,8 +379,30 @@ uint8_t machine_state::ram_read(const uint16_t address)
 	return RAM[address];
 }
 
+uint8_t machine_state::ram_read(const uint16_t address)
+{
+	const uint8_t value = ram_read_fetch(address);
+	if (debugger && debugger->has_read_watch) [[unlikely]]
+		debugger->on_read(this, address, value);
+	return value;
+}
+
 void machine_state::ram_write(const uint16_t address, const uint8_t value)
 {
+	if (debugger && debugger->has_write_watch) [[unlikely]]
+	{
+		uint8_t old_val = RAM[address];
+		if (!raw_ram && write_map[address >> 8] != 0 && is_io_on)
+		{
+			if (address < 0xD400) old_val = debug_peek_space(this, memory_space::vic, address);
+			else if (address < 0xD800) old_val = debug_peek_space(this, memory_space::sid, address);
+			else if (address < 0xDC00) old_val = debug_peek_space(this, memory_space::color, address);
+			else if (address < 0xDD00) old_val = debug_peek_space(this, memory_space::cia1, address);
+			else if (address < 0xDE00) old_val = debug_peek_space(this, memory_space::cia2, address);
+		}
+		debugger->on_write(this, address, old_val, value);
+	}
+
 	if (raw_ram)
 	{
 		RAM[address] = value;
@@ -1079,6 +1226,14 @@ void machine::exec(const int32_t cycles)
 {
 	if (!_impl->key_queue.empty()) _impl->apply_queued_keys();
 	if (_impl->state.sid_player.active) sid_player_step(*this);
+	if (_impl->state.debugger)
+	{
+		cpu_run_options opts;
+		opts.max_cycles = cycles;
+		opts.stop_on_traps = false;
+		(void)cpu_exec_debug(&_impl->state, opts);
+		return;
+	}
 	cpu_exec(&_impl->state, cycles);
 }
 
@@ -1172,11 +1327,336 @@ uint8_t machine::peek(const uint16_t address) const noexcept
 	return debug_peek(&_impl->state, address);
 }
 
+uint8_t machine::peek(const memory_space space, const uint16_t address) const noexcept
+{
+	return debug_peek_space(&_impl->state, space, address);
+}
+
+void machine::poke(const memory_space space, const uint16_t address, const uint8_t value)
+{
+	auto& s = _impl->state;
+	// Host-initiated pokes should not falsely trigger CPU watchpoints.
+	auto* const saved_dbg = s.debugger;
+	s.debugger = nullptr;
+	switch (space)
+	{
+	case memory_space::cpu: s.ram_write(address, value); break;
+	case memory_space::ram:
+		s.RAM[address] = value;
+		if (address <= 1) s.update_memory_map();
+		break;
+	case memory_space::color: s.color_ram[address & 0x03FF] = value & 0x0F; break;
+	case memory_space::vic: s.write_vic(static_cast<uint16_t>(0xD000 | (address & 0x3F)), value); break;
+	case memory_space::cia1: s.write_cia1(static_cast<uint16_t>(0xDC00 | (address & 0x0F)), value); break;
+	case memory_space::cia2: s.write_cia2(static_cast<uint16_t>(0xDD00 | (address & 0x0F)), value); break;
+	case memory_space::sid: s.sid_write(address & 0x1F, value); break;
+	}
+	s.debugger = saved_dbg;
+}
+
+void machine::load_ram(const uint16_t address, const std::span<const uint8_t> data)
+{
+	auto& s = _impl->state;
+	bool touched_port = false;
+	for (size_t i = 0; i < data.size(); ++i)
+	{
+		const auto dst = static_cast<uint16_t>(address + i);
+		s.RAM[dst] = data[i];
+		if (dst <= 1) touched_port = true;
+	}
+	if (touched_port) s.update_memory_map();
+}
+
+cpu_registers machine::registers() const noexcept
+{
+	const auto& c = _impl->state.cpu;
+	return {c.pc, c.a, c.x, c.y, c.sp, c.status};
+}
+
+void machine::set_registers(const cpu_registers& regs) noexcept
+{
+	auto& c = _impl->state.cpu;
+	c.pc = regs.pc;
+	c.a = regs.a;
+	c.x = regs.x;
+	c.y = regs.y;
+	c.sp = regs.sp;
+	c.status = static_cast<uint8_t>(regs.status | FLAG_CONSTANT);
+	_impl->state.cpu_halted = false;
+}
+
 debug_snapshot machine::capture_debug() const
 {
 	debug_snapshot out;
 	debug_capture(&_impl->state, out);
 	return out;
+}
+
+int machine::add_breakpoint(const uint16_t address, const bool temporary, const int ignore_count)
+{
+	auto& dbg = _impl->dbg;
+	const int id = dbg.next_id++;
+	dbg.breakpoints.push_back({id, address, true, temporary, std::max(0, ignore_count), 0});
+	dbg.rebuild_masks();
+	_impl->sync_debugger_ptr();
+	return id;
+}
+
+bool machine::remove_breakpoint(const int id)
+{
+	auto& bps = _impl->dbg.breakpoints;
+	const auto it = std::find_if(bps.begin(), bps.end(), [id](const breakpoint& b) { return b.id == id; });
+	if (it == bps.end()) return false;
+	bps.erase(it);
+	_impl->dbg.rebuild_masks();
+	_impl->sync_debugger_ptr();
+	return true;
+}
+
+void machine::clear_breakpoints()
+{
+	_impl->dbg.breakpoints.clear();
+	_impl->dbg.rebuild_masks();
+	_impl->sync_debugger_ptr();
+}
+
+std::vector<breakpoint> machine::breakpoints() const
+{
+	return _impl->dbg.breakpoints;
+}
+
+int machine::add_watchpoint(const uint16_t start, const uint16_t end, const uint8_t kind,
+                            const std::optional<uint8_t> match_value)
+{
+	auto& dbg = _impl->dbg;
+	const int id = dbg.next_id++;
+	const uint16_t lo = std::min(start, end);
+	const uint16_t hi = std::max(start, end);
+	dbg.watchpoints.push_back({id, lo, hi, kind, true, match_value, 0});
+	dbg.rebuild_masks();
+	_impl->sync_debugger_ptr();
+	return id;
+}
+
+bool machine::remove_watchpoint(const int id)
+{
+	auto& wps = _impl->dbg.watchpoints;
+	const auto it = std::find_if(wps.begin(), wps.end(), [id](const watchpoint& w) { return w.id == id; });
+	if (it == wps.end()) return false;
+	wps.erase(it);
+	_impl->dbg.rebuild_masks();
+	_impl->sync_debugger_ptr();
+	return true;
+}
+
+void machine::clear_watchpoints()
+{
+	_impl->dbg.watchpoints.clear();
+	_impl->dbg.rebuild_masks();
+	_impl->sync_debugger_ptr();
+}
+
+std::vector<watchpoint> machine::watchpoints() const
+{
+	return _impl->dbg.watchpoints;
+}
+
+void machine::set_break_on_brk(const bool enabled)
+{
+	_impl->dbg.break_on_brk = enabled;
+	_impl->sync_debugger_ptr();
+}
+
+bool machine::break_on_brk() const noexcept
+{
+	return _impl->dbg.break_on_brk;
+}
+
+void machine::set_break_on_jam(const bool enabled)
+{
+	_impl->dbg.break_on_jam = enabled;
+}
+
+bool machine::break_on_jam() const noexcept
+{
+	return _impl->dbg.break_on_jam;
+}
+
+bool machine::has_debug_traps() const noexcept
+{
+	return _impl->dbg.has_traps();
+}
+
+void machine::set_trace_enabled(const bool enabled, const size_t capacity)
+{
+	auto& dbg = _impl->dbg;
+	dbg.trace_enabled = enabled;
+	if (enabled)
+	{
+		const size_t cap = std::clamp<size_t>(capacity, 16, 16384);
+		if (dbg.trace_ring.size() != cap)
+		{
+			dbg.trace_ring.assign(cap, {});
+			dbg.trace_head = 0;
+			dbg.trace_count = 0;
+		}
+	}
+	_impl->sync_debugger_ptr();
+}
+
+bool machine::trace_enabled() const noexcept
+{
+	return _impl->dbg.trace_enabled;
+}
+
+std::vector<trace_entry> machine::trace() const
+{
+	const auto& dbg = _impl->dbg;
+	std::vector<trace_entry> out;
+	if (dbg.trace_ring.empty() || dbg.trace_count == 0) return out;
+	out.reserve(dbg.trace_count);
+	const size_t cap = dbg.trace_ring.size();
+	const size_t oldest = (dbg.trace_head + cap - dbg.trace_count) % cap;
+	for (size_t i = 0; i < dbg.trace_count; ++i) out.push_back(dbg.trace_ring[(oldest + i) % cap]);
+	return out;
+}
+
+void machine::clear_trace()
+{
+	_impl->dbg.trace_head = 0;
+	_impl->dbg.trace_count = 0;
+}
+
+debug_event machine::step_instruction()
+{
+	if (!_impl->key_queue.empty()) _impl->apply_queued_keys();
+	_impl->state.debugger = &_impl->dbg;
+	cpu_run_options opts;
+	opts.max_instructions = 1;
+	opts.stop_on_traps = true;
+	opts.skip_first_bp = true;
+	const auto ev = cpu_exec_debug(&_impl->state, opts);
+	_impl->sync_debugger_ptr();
+	return ev;
+}
+
+debug_event machine::step_over(const int32_t max_cycles)
+{
+	if (debug_peek(&_impl->state, _impl->state.cpu.pc) != 0x20) return step_instruction();
+	if (!_impl->key_queue.empty()) _impl->apply_queued_keys();
+	_impl->state.debugger = &_impl->dbg;
+	cpu_run_options opts;
+	opts.max_cycles = std::max(1, max_cycles);
+	opts.stop_on_traps = true;
+	opts.skip_first_bp = true;
+	opts.initial_depth = 0;
+	opts.stop_depth = 0;
+	opts.wait_for_call = true;
+	const auto ev = cpu_exec_debug(&_impl->state, opts);
+	_impl->sync_debugger_ptr();
+	return ev;
+}
+
+debug_event machine::step_out(const int32_t max_cycles)
+{
+	if (!_impl->key_queue.empty()) _impl->apply_queued_keys();
+	_impl->state.debugger = &_impl->dbg;
+	cpu_run_options opts;
+	opts.max_cycles = std::max(1, max_cycles);
+	opts.stop_on_traps = true;
+	opts.skip_first_bp = true;
+	opts.initial_depth = 1;
+	opts.stop_depth = 0;
+	const auto ev = cpu_exec_debug(&_impl->state, opts);
+	_impl->sync_debugger_ptr();
+	return ev;
+}
+
+debug_event machine::exec_debug(const int32_t cycles, const bool skip_first_bp)
+{
+	if (!_impl->key_queue.empty()) _impl->apply_queued_keys();
+	if (_impl->state.sid_player.active) sid_player_step(*this);
+	_impl->state.debugger = &_impl->dbg;
+	cpu_run_options opts;
+	opts.max_cycles = std::max(1, cycles);
+	opts.stop_on_traps = true;
+	opts.skip_first_bp = skip_first_bp;
+	const auto ev = cpu_exec_debug(&_impl->state, opts);
+	_impl->sync_debugger_ptr();
+	return ev;
+}
+
+debug_event machine::exec_frame_debug(const bool skip_first_bp)
+{
+	const auto& vic = _impl->state.vic;
+	return exec_debug((RASTER_LINES_PER_FRAME - vic.raster_line) * CYCLES_PER_RASTER_LINE - vic.line_cycle,
+	                  skip_first_bp);
+}
+
+debug_event machine::run_to_raster(const uint16_t line, const int32_t max_cycles)
+{
+	if (!_impl->key_queue.empty()) _impl->apply_queued_keys();
+	_impl->state.debugger = &_impl->dbg;
+	cpu_run_options opts;
+	opts.max_cycles = std::max(1, max_cycles);
+	opts.stop_on_traps = true;
+	opts.skip_first_bp = true;
+	opts.target_raster = static_cast<int>(line % static_cast<uint16_t>(RASTER_LINES_PER_FRAME));
+	const auto ev = cpu_exec_debug(&_impl->state, opts);
+	_impl->sync_debugger_ptr();
+	return ev;
+}
+
+void machine::start_profile(const std::optional<uint16_t> span_start, const std::optional<uint16_t> span_end)
+{
+	auto& dbg = _impl->dbg;
+	dbg.profile = profile_data{};
+	dbg.profile.pc_cycles.assign(65536, 0);
+	dbg.profile.pc_hits.assign(65536, 0);
+	if (span_start)
+	{
+		dbg.profile.span.active = true;
+		dbg.profile.span.start_pc = *span_start;
+		dbg.profile.span.end_pc = span_end.value_or(*span_start);
+	}
+	dbg.irq_depth = 0;
+	dbg.irq_start_cycles = 0;
+	dbg.span_running = false;
+	dbg.span_start_cycles = 0;
+	dbg.profiling = true;
+	_impl->sync_debugger_ptr();
+}
+
+profile_data machine::stop_profile()
+{
+	auto& dbg = _impl->dbg;
+	dbg.profiling = false;
+	dbg.span_running = false;
+	_impl->sync_debugger_ptr();
+	profile_data out = std::move(dbg.profile);
+	dbg.profile = profile_data{};
+	return out;
+}
+
+bool machine::profiling() const noexcept
+{
+	return _impl->dbg.profiling;
+}
+
+machine_snapshot machine::save_snapshot() const
+{
+	auto snap = std::make_shared<machine_snapshot::impl>();
+	snap->state = _impl->state;
+	snap->state.debugger = nullptr;
+	return {std::move(snap)};
+}
+
+void machine::restore_snapshot(const machine_snapshot& snapshot)
+{
+	if (!snapshot) return;
+	_impl->clear_keys();
+	_impl->state = snapshot.data->state;
+	_impl->sync_debugger_ptr();
 }
 
 void machine::set_joystick(const int port, const uint8_t pressed)
