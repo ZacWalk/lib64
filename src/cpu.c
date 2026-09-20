@@ -180,6 +180,16 @@ static uint16_t get_ea(c64_machine_state* s, uint16_t ea)
 	return c64_state_ram_read(s, ea);
 }
 
+/* A read that crosses a page spends a cycle fixing the address's high byte, so its operand is read a cycle later. */
+static uint16_t paged(c64_machine_state* s, uint16_t ea)
+{
+	if (s->penalty_addr)
+	{
+		s->bus_delay += 1;
+	}
+	return ea;
+}
+
 static uint16_t get_a(const c64_machine_state* s)
 {
 	return s->cpu.a;
@@ -1153,7 +1163,9 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 		const int64_t cycles_before = s->clock_ticks;
 		const int32_t raster_before = s->vic.raster_line;
 
-		const cpu_interrupt intr = (s->nmi_pending || s->irq_pending) ? service_interrupts(s) : INTERRUPT_NONE;
+		/* A jammed 6510 answers neither IRQ nor NMI; only a reset frees it. */
+		const cpu_interrupt intr = !s->cpu_halted && (s->nmi_pending || s->irq_pending) ? service_interrupts(s)
+		                                                                                : INTERRUPT_NONE;
 		if (intr != INTERRUPT_NONE)
 		{
 			if (debug)
@@ -1185,13 +1197,13 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 		}
 
 		/* A program that revectors $0330 to its own loader does not reach the default ROM routine. */
-		if (s->cpu.pc == kernal_load && c64_medium_held(s, C64_MEDIUM_DISK) && !s->raw_ram &&
+		if (!s->cpu_halted && s->cpu.pc == kernal_load && c64_medium_held(s, C64_MEDIUM_DISK) && !s->raw_ram &&
 		    s->read_map[kernal_load >> 8] == 2 && c64_state_kernal_load(s))
 		{
 			continue;
 		}
 
-		if (s->cpu.pc == editor_wait && c64_state_autostart_pending(s) && !s->raw_ram &&
+		if (!s->cpu_halted && s->cpu.pc == editor_wait && c64_state_autostart_pending(s) && !s->raw_ram &&
 		    s->read_map[s->cpu.pc >> 8] == 2)
 		{
 			c64_state_editor_waiting(s);
@@ -1289,7 +1301,7 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0x10: bpl(s, rel(s)); break;
 		case 0x11:
-			ea = indy(s);
+			ea = paged(s, indy(s));
 			put_a(s, ora(s, get_ea(s, ea)));
 			break;
 		case 0x15:
@@ -1302,11 +1314,11 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0x18: clc(s); break;
 		case 0x19:
-			ea = absy(s);
+			ea = paged(s, absy(s));
 			put_a(s, ora(s, get_ea(s, ea)));
 			break;
 		case 0x1D:
-			ea = absx(s);
+			ea = paged(s, absx(s));
 			put_a(s, ora(s, get_ea(s, ea)));
 			break;
 		case 0x1E:
@@ -1353,7 +1365,7 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0x30: bmi(s, rel(s)); break;
 		case 0x31:
-			ea = indy(s);
+			ea = paged(s, indy(s));
 			put_a(s, op_and(s, get_ea(s, ea)));
 			break;
 		case 0x35:
@@ -1366,11 +1378,11 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0x38: sec(s); break;
 		case 0x39:
-			ea = absy(s);
+			ea = paged(s, absy(s));
 			put_a(s, op_and(s, get_ea(s, ea)));
 			break;
 		case 0x3D:
-			ea = absx(s);
+			ea = paged(s, absx(s));
 			put_a(s, op_and(s, get_ea(s, ea)));
 			break;
 		case 0x3E:
@@ -1410,7 +1422,7 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0x50: bvc(s, rel(s)); break;
 		case 0x51:
-			ea = indy(s);
+			ea = paged(s, indy(s));
 			put_a(s, eor(s, get_ea(s, ea)));
 			break;
 		case 0x55:
@@ -1423,11 +1435,11 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0x58: cli(s); break;
 		case 0x59:
-			ea = absy(s);
+			ea = paged(s, absy(s));
 			put_a(s, eor(s, get_ea(s, ea)));
 			break;
 		case 0x5D:
-			ea = absx(s);
+			ea = paged(s, absx(s));
 			put_a(s, eor(s, get_ea(s, ea)));
 			break;
 		case 0x5E:
@@ -1467,7 +1479,7 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0x70: bvs(s, rel(s)); break;
 		case 0x71:
-			ea = indy(s);
+			ea = paged(s, indy(s));
 			put_a(s, adc(s, get_ea(s, ea)));
 			break;
 		case 0x75:
@@ -1480,11 +1492,11 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0x78: sei(s); break;
 		case 0x79:
-			ea = absy(s);
+			ea = paged(s, absy(s));
 			put_a(s, adc(s, get_ea(s, ea)));
 			break;
 		case 0x7D:
-			ea = absx(s);
+			ea = paged(s, absx(s));
 			put_a(s, adc(s, get_ea(s, ea)));
 			break;
 		case 0x7E:
@@ -1592,7 +1604,7 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0xB0: bcs(s, rel(s)); break;
 		case 0xB1:
-			ea = indy(s);
+			ea = paged(s, indy(s));
 			lda(s, get_ea(s, ea));
 			break;
 		case 0xB4:
@@ -1609,20 +1621,20 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0xB8: clv(s); break;
 		case 0xB9:
-			ea = absy(s);
+			ea = paged(s, absy(s));
 			lda(s, get_ea(s, ea));
 			break;
 		case 0xBA: tsx(s); break;
 		case 0xBC:
-			ea = absx(s);
+			ea = paged(s, absx(s));
 			ldy(s, get_ea(s, ea));
 			break;
 		case 0xBD:
-			ea = absx(s);
+			ea = paged(s, absx(s));
 			lda(s, get_ea(s, ea));
 			break;
 		case 0xBE:
-			ea = absy(s);
+			ea = paged(s, absy(s));
 			ldx(s, get_ea(s, ea));
 			break;
 		case 0xC0:
@@ -1665,7 +1677,7 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0xD0: bne(s, rel(s)); break;
 		case 0xD1:
-			ea = indy(s);
+			ea = paged(s, indy(s));
 			cmp(s, get_ea(s, ea));
 			break;
 		case 0xD5:
@@ -1678,11 +1690,11 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0xD8: cld(s); break;
 		case 0xD9:
-			ea = absy(s);
+			ea = paged(s, absy(s));
 			cmp(s, get_ea(s, ea));
 			break;
 		case 0xDD:
-			ea = absx(s);
+			ea = paged(s, absx(s));
 			cmp(s, get_ea(s, ea));
 			break;
 		case 0xDE:
@@ -1732,7 +1744,7 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0xF0: beq(s, rel(s)); break;
 		case 0xF1:
-			ea = indy(s);
+			ea = paged(s, indy(s));
 			put_a(s, sbc(s, get_ea(s, ea)));
 			break;
 		case 0xF5:
@@ -1745,11 +1757,11 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			break;
 		case 0xF8: sed(s); break;
 		case 0xF9:
-			ea = absy(s);
+			ea = paged(s, absy(s));
 			put_a(s, sbc(s, get_ea(s, ea)));
 			break;
 		case 0xFD:
-			ea = absx(s);
+			ea = paged(s, absx(s));
 			put_a(s, sbc(s, get_ea(s, ea)));
 			break;
 		case 0xFE:
@@ -1798,9 +1810,9 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 		case 0xA3: lax(s, get_ea(s, indx(s))); break;
 		case 0xA7: lax(s, get_ea(s, zp(s))); break;
 		case 0xAF: lax(s, get_ea(s, abso(s))); break;
-		case 0xB3: lax(s, get_ea(s, indy(s))); break;
+		case 0xB3: lax(s, get_ea(s, paged(s, indy(s)))); break;
 		case 0xB7: lax(s, get_ea(s, zpy(s))); break;
-		case 0xBF: lax(s, get_ea(s, absy(s))); break;
+		case 0xBF: lax(s, get_ea(s, paged(s, absy(s)))); break;
 
 		case 0xC3: dcp(s, indx(s)); break;
 		case 0xC7: dcp(s, zp(s)); break;
@@ -1825,7 +1837,7 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 		case 0x8B: ane(s, get_ea(s, imm(s, debug))); break;
 		case 0xAB: lxa(s, get_ea(s, imm(s, debug))); break;
 		case 0xCB: sbx(s, get_ea(s, imm(s, debug))); break;
-		case 0xBB: las(s, get_ea(s, absy(s))); break;
+		case 0xBB: las(s, get_ea(s, paged(s, absy(s)))); break;
 
 		case 0x93: sh_store(s, indy_base(s), s->cpu.y, (uint8_t)(s->cpu.a & s->cpu.x)); break; /* SHA (ind),Y */
 		case 0x9F: sh_store(s, abs_base(s), s->cpu.y, (uint8_t)(s->cpu.a & s->cpu.x)); break;  /* SHA abs,Y */
@@ -1839,11 +1851,11 @@ static inline c64_debug_event cpu_exec_body(c64_machine_state* s, const c64_cpu_
 			/* clang-format off */
 		/* NOPs that still read their operand, and so can touch I/O. */
 		case 0x1A: case 0x3A: case 0x5A: case 0x7A: case 0xDA: case 0xFA: break;
-		case 0x80: case 0x82: case 0x89: case 0xC2: case 0xE2: imm(s, debug); break;
+		case 0x80: case 0x82: case 0x89: case 0xC2: case 0xE2: get_ea(s, imm(s, debug)); break;
 		case 0x04: case 0x44: case 0x64: get_ea(s, zp(s)); break;
 		case 0x14: case 0x34: case 0x54: case 0x74: case 0xD4: case 0xF4: get_ea(s, zpx(s)); break;
 		case 0x0C: get_ea(s, abso(s)); break;
-		case 0x1C: case 0x3C: case 0x5C: case 0x7C: case 0xDC: case 0xFC: get_ea(s, absx(s)); break;
+		case 0x1C: case 0x3C: case 0x5C: case 0x7C: case 0xDC: case 0xFC: get_ea(s, paged(s, absx(s))); break;
 		/* clang-format on */
 		default:
 		{

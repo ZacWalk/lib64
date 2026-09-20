@@ -783,6 +783,12 @@ static void test_identify(dd_test* t)
 	                     __LINE__);
 	if (m != NULL && unsigned_image.p != NULL)
 	{
+		const dd_view_u8 signature = dd_view_of("C64 CARTRIDGE   ", 16);
+		(void)dd_test_expect(t,
+		                     c64_identify(signature) == C64_MEDIA_CARTRIDGE &&
+		                         c64_machine_autostart(m, signature, dd_view_u8_make(NULL, 0)) == DD_TRUNCATED,
+		                     "a CRT cut short after its signature is a cartridge, and too short to start", __FILE__,
+		                     __LINE__);
 		(void)dd_test_expect(t,
 		                     c64_machine_autostart(m, c64_test_bytes_view(unsigned_image), dd_view_u8_make(NULL, 0)) ==
 		                             DD_UNSUPPORTED &&
@@ -966,6 +972,13 @@ static const state_corruption corruptions[] = {
 	{offsetof(c64_machine_state, vic) + offsetof(c64_vic, sprite_bus), 4, 0xFF, "sprite DMA past the cycles it takes"},
 	{offsetof(c64_machine_state, sid_player) + offsetof(c64_sid_player, clock_hz), 4, 0,
      "a player's clock of no hertz, which it divides by"},
+	{offsetof(c64_machine_state, clock_ticks), 8, 0x7F, "a clock so near its limit that running would overflow it"},
+	{offsetof(c64_machine_state, sid) + offsetof(c64_sid_chip, voices) + offsetof(c64_voice, envelope) +
+         offsetof(c64_env, exponential_counter),
+     4, 0x7F, "an envelope's exponential counter past any period"},
+	{offsetof(c64_machine_state, sid) + offsetof(c64_sid_chip, voices) + offsetof(c64_voice, envelope) +
+         offsetof(c64_env, rate),
+     2, 0x55, "an envelope rate that is none of the chip's"},
 };
 
 /* A snapshot's state is input: one holding what no machine's code could have made - a bool that is neither true nor

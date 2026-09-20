@@ -368,6 +368,10 @@ static bool tokenize_line(dd_arena* a, basic_tokens* t, dd_string content)
 	bool in_rem = false;
 	bool in_data = false;
 	size_t i = 0;
+	/* The first '}' at or after the last brace searched from, and whether one was searched for: a brace before next_close
+	   has the same '}' after it, so a line of unclosed braces is scanned once, not once per brace. */
+	size_t next_close = 0;
+	bool searched = false;
 
 	while (i < content.len)
 	{
@@ -384,18 +388,19 @@ static bool tokenize_line(dd_arena* a, basic_tokens* t, dd_string content)
 		}
 		if (in_string && ch == '{')
 		{
-			size_t close = content.len;
 			uint8_t code = 0;
 			int32_t count = 0;
-			for (size_t j = i + 1; j < content.len && close == content.len; ++j)
+			if (!searched || i >= next_close)
 			{
-				if (content.p[j] == '}')
+				next_close = i + 1;
+				while (next_close < content.len && content.p[next_close] != '}')
 				{
-					close = j;
+					++next_close;
 				}
+				searched = true;
 			}
-			if (close != content.len &&
-			    parse_control_code(c64_string_sub(content, i + 1, close - i - 1), &code, &count))
+			if (next_close < content.len &&
+			    parse_control_code(c64_string_sub(content, i + 1, next_close - i - 1), &code, &count))
 			{
 				for (int32_t k = 0; k < count; ++k)
 				{
@@ -404,7 +409,7 @@ static bool tokenize_line(dd_arena* a, basic_tokens* t, dd_string content)
 						return false;
 					}
 				}
-				i = close + 1;
+				i = next_close + 1;
 				continue;
 			}
 		}

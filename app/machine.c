@@ -1535,6 +1535,14 @@ const app8_outcome* app8_open(const app8_open_spec* spec, app8_start start, bool
 	                              : named_like_assembly(spec->path);
 	const bool is_basic = is_inline ? txt_icmp(spec->format, cstr("basic")) == 0 : named_like_basic(spec->path);
 	memset(out, 0, sizeof *out);
+	/* Reload keeps the spec in fixed buffers: a name too long for one is refused, rather than kept cut to fit. */
+	if (spec->path.len >= sizeof a->last_open.path || spec->format.len >= sizeof a->last_open.format ||
+	    spec->entry.len >= sizeof a->last_open.entry || spec->symbols_path.len >= sizeof a->last_open.symbols_path)
+	{
+		(void)snprintf(out->error, sizeof out->error, "The file name, format, entry or symbol file name is too long.");
+		dd_arena_restore(&a->scratch, mark);
+		return out;
+	}
 	if (is_asm)
 	{
 		open_assembly(a, spec, start, rebind_traps, export_path, basic_stub, out);

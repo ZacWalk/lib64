@@ -111,11 +111,6 @@ static uint32_t to_ms(double seconds)
 	return seconds <= 0.0 ? 0u : (seconds >= 4.0e6 ? 4000000000u : (uint32_t)(seconds * 1000.0));
 }
 
-static void copy_text(char* to, size_t cap, dd_string from)
-{
-	(void)snprintf(to, cap, "%.*s", (int)from.len, (const char*)from.p);
-}
-
 static const char* sid_name(uint32_t model)
 {
 	return model == (uint32_t)C64_SID_MOS8580 ? "8580" : "6581";
@@ -215,11 +210,10 @@ static bool held_ready(void* ctx)
 static void held_answer(void* ctx, bool ready, ui_agent_result* result)
 {
 	app8_wait* w = (app8_wait*)ctx;
-	app8_state* a = app8();
 	(void)ready;
-	sys_atomic_store_u32(w->port == 1 ? &a->agent_joy1 : &a->agent_joy2, 0);
-	app8_answer_view(result, -1);
 	wait_free(w);
+	app8_publish_agent_joy();
+	app8_answer_view(result, -1);
 }
 
 /* ---- c64_open ---------------------------------------------------------------------------------------------------- */
@@ -381,7 +375,14 @@ void app8_tool_open(void* ctx, ui_agent_call* call)
 	}
 	if (has(call, "song"))
 	{
-		spec.song = (uint32_t)arg_number(call, "song", 0.0);
+		char error[APP8_ERROR];
+		int64_t song = 0;
+		if (!app8_arg_int(call, "song", 0, 256, 0, &song, error, sizeof error))
+		{
+			fail(r, error);
+			return;
+		}
+		spec.song = (uint32_t)song;
 	}
 	if (has(call, "sid_model"))
 	{
@@ -654,14 +655,19 @@ static void list_symbols(ui_agent_result* r, const ui_agent_call* call)
 	const app8_symbols* syms = app8_syms();
 	const dd_string kind = arg_text(call, "kind", "all");
 	const double limit_arg = arg_number(call, "limit", 100.0);
-	const size_t limit = limit_arg >= 1.0 ? (size_t)limit_arg : 100;
+	const size_t limit = limit_arg >= 1.0 ? (size_t)app8_whole(limit_arg, 1, 1000000) : 100;
 	txt_json_writer* j = ui_agent_result_json(r);
 	char filter[APP8_EXPR];
+	char error[APP8_ERROR];
 	char line[200];
 	size_t matched = 0;
 	size_t shown = 0;
 	size_t i;
-	copy_text(filter, sizeof filter, arg_text(call, "filter", NULL));
+	if (!app8_copy_text(filter, sizeof filter, arg_text(call, "filter", NULL), "filter", error, sizeof error))
+	{
+		fail(r, error);
+		return;
+	}
 	for (i = 0; i < syms->count; ++i)
 	{
 		matched += symbol_listed(&syms->all[i], kind, filter) ? 1u : 0u;
@@ -799,11 +805,18 @@ void app8_tool_wait(void* ctx, ui_agent_call* call)
 	const dd_string gone = arg_text(call, "gone", NULL);
 	const bool autostart_done = ui_agent_arg_flag(call, cstr("autostart_done"), false);
 	const bool frames = has(call, "frames");
+	char error[APP8_ERROR];
+	int64_t frame_count = 0;
 	app8_wait* w;
 	(void)ctx;
 	if (text.len == 0 && gone.len == 0 && !autostart_done && !frames)
 	{
 		fail(r, "Specify at least one condition: text, gone, autostart_done, or frames.");
+		return;
+	}
+	if (!app8_arg_int(call, "frames", 0, INT64_C(1) << 40, 0, &frame_count, error, sizeof error))
+	{
+		fail(r, error);
 		return;
 	}
 	w = wait_take(APP8_WAIT_SCREEN);
@@ -812,57 +825,109 @@ void app8_tool_wait(void* ctx, ui_agent_call* call)
 		fail(r, "Too many calls are waiting: wait for one to answer first.");
 		return;
 	}
-	copy_text(w->text, sizeof w->text, text);
-	copy_text(w->gone, sizeof w->gone, gone);
+	if (!app8_copy_text(w->text, sizeof w->text, text, "text", error, sizeof error) ||
+	    !app8_copy_text(w->gone, sizeof w->gone, gone, "gone", error, sizeof error))
+	{
+		wait_free(w);
+		fail(r, error);
+		return;
+	}
 	w->autostart_done = autostart_done;
 	w->has_frames = frames;
-	w->target_frame = (uint64_t)sys_atomic_load_uptr(&a->emu_frames) + (uint64_t)arg_number(call, "frames", 0.0);
+	w->target_frame = (uint64_t)sys_atomic_load_uptr(&a->emu_frames) + (uint64_t)frame_count;
 	ui_agent_call_answer_when(call, screen_ready, w, 0, to_ms(arg_number(call, "timeout_s", 10.0)), false,
 	                          screen_answer, w);
 }
 
-static uint8_t joystick_bits(dd_view_string names)
+/* The lines the direction names press as bits: false, with the name in error, when one of them is not a direction. */
+static bool joystick_bits(dd_view_string names, uint8_t* bits, char* error, size_t error_cap)
 {
-	uint8_t bits = 0;
 	size_t i;
+	*bits = 0;
 	for (i = 0; i < names.len; ++i)
 	{
 		if (is(names.p[i], "up"))
 		{
-			bits |= C64_JOYSTICK_UP;
+			*bits |= C64_JOYSTICK_UP;
 		}
 		else if (is(names.p[i], "down"))
 		{
-			bits |= C64_JOYSTICK_DOWN;
+			*bits |= C64_JOYSTICK_DOWN;
 		}
 		else if (is(names.p[i], "left"))
 		{
-			bits |= C64_JOYSTICK_LEFT;
+			*bits |= C64_JOYSTICK_LEFT;
 		}
 		else if (is(names.p[i], "right"))
 		{
-			bits |= C64_JOYSTICK_RIGHT;
+			*bits |= C64_JOYSTICK_RIGHT;
 		}
 		else if (is(names.p[i], "fire"))
 		{
-			bits |= C64_JOYSTICK_FIRE;
+			*bits |= C64_JOYSTICK_FIRE;
+		}
+		else
+		{
+			(void)snprintf(error, error_cap, "Unknown joystick direction '%.*s': use up, down, left, right or fire.",
+			               (int)names.p[i].len, (const char*)names.p[i].p);
+			return false;
 		}
 	}
-	return bits;
+	return true;
+}
+
+/* The agent's joystick lines presented to the emulator, per port: what the port is held at continuously, what a script
+   presses, and each timed hold's own lines until its deadline. Each holder's lines come and go with it alone. */
+void app8_publish_agent_joy(void)
+{
+	app8_state* a = app8();
+	uint32_t port;
+	for (port = 0; port < 2; ++port)
+	{
+		uint32_t lines = a->joy_continuous[port] | a->joy_script[port];
+		uint32_t i;
+		for (i = 0; i < APP8_WAITS; ++i)
+		{
+			if (a->waits[i].kind == (uint32_t)APP8_WAIT_JOYSTICK && a->waits[i].port == port + 1)
+			{
+				lines |= a->waits[i].bits;
+			}
+		}
+		sys_atomic_store_u32(port == 0 ? &a->agent_joy1 : &a->agent_joy2, lines);
+	}
 }
 
 void app8_tool_joystick(void* ctx, ui_agent_call* call)
 {
 	app8_state* a = app8();
 	ui_agent_result* r = ui_agent_call_result(call);
-	const uint32_t port = arg_number(call, "port", 2.0) == 1.0 ? 1u : 2u;
 	dd_string names[8];
-	const size_t count = ui_agent_arg_texts(call, cstr("directions"), dd_slice_string_make(names, 8));
-	const uint8_t bits = joystick_bits(dd_view_string_make(names, count < 8 ? count : 8));
-	const double hold = arg_number(call, "hold_s", bits != 0 ? 0.2 : 0.0);
-	app8_wait* w = NULL;
+	char error[APP8_ERROR];
+	int64_t port = 2;
+	uint8_t bits = 0;
+	size_t count;
+	double hold;
+	app8_wait* w;
 	(void)ctx;
-	/* A held press takes its wait first, so a call refused for want of one leaves the port as it was. */
+	if (!app8_arg_int(call, "port", 1, 2, 2, &port, error, sizeof error))
+	{
+		fail(r, error);
+		return;
+	}
+	count = ui_agent_arg_texts(call, cstr("directions"), dd_slice_string_make(names, 8));
+	if (!app8_check_limit(count, 8, "directions", error, sizeof error) ||
+	    !joystick_bits(dd_view_string_make(names, count), &bits, error, sizeof error))
+	{
+		fail(r, error);
+		return;
+	}
+	hold = arg_number(call, "hold_s", bits != 0 ? 0.2 : 0.0);
+	if (!(hold >= 0.0 && hold <= 10.0))
+	{
+		fail(r, "hold_s must be from 0 to 10 seconds.");
+		return;
+	}
+	/* A timed press takes its wait first, so a call refused for want of one leaves the port as it was. */
 	if (bits != 0 && hold > 0.0)
 	{
 		w = wait_take(APP8_WAIT_JOYSTICK);
@@ -871,16 +936,22 @@ void app8_tool_joystick(void* ctx, ui_agent_call* call)
 			fail(r, "Too many calls are waiting: wait for one to answer first.");
 			return;
 		}
-	}
-	sys_atomic_store_u32(port == 1 ? &a->agent_joy1 : &a->agent_joy2, bits);
-	if (w == NULL)
-	{
-		app8_answer_view(r, -1);
+		w->port = (uint32_t)port;
+		w->bits = bits;
+		w->deadline = now_seconds() + hold;
+		app8_publish_agent_joy();
+		ui_agent_call_answer_when(call, held_ready, w, 0, to_ms(hold + 0.5), false, held_answer, w);
 		return;
 	}
-	w->port = port;
-	w->deadline = now_seconds() + hold;
-	ui_agent_call_answer_when(call, held_ready, w, 0, to_ms(hold + 0.5), false, held_answer, w);
+	/* Held continuously, or released with no directions: the port keeps these lines until another call sets them. A
+	   release also lets go of the lines a script left pressed, which nothing else would. */
+	a->joy_continuous[port - 1] = bits;
+	if (bits == 0)
+	{
+		a->joy_script[port - 1] = 0;
+	}
+	app8_publish_agent_joy();
+	app8_answer_view(r, -1);
 }
 
 /* ---- c64_sid ----------------------------------------------------------------------------------------------------- */
@@ -928,13 +999,20 @@ void app8_tool_sid(void* ctx, ui_agent_call* call)
 	uint32_t song;
 	uint32_t songs;
 	uint32_t i;
+	char error[APP8_ERROR];
+	int64_t requested = 1;
 	const char* model;
 	char line[160];
 	(void)ctx;
+	if (has(call, "song") && !app8_arg_int(call, "song", 1, 256, 1, &requested, error, sizeof error))
+	{
+		fail(r, error);
+		return;
+	}
 	sys_mutex_lock_exclusive(&a->machine_lock);
 	if (has(call, "song"))
 	{
-		const dd_status status = c64_machine_sid_select_song(a->machine, (uint32_t)arg_number(call, "song", 1.0));
+		const dd_status status = c64_machine_sid_select_song(a->machine, (uint32_t)requested);
 		if (status != DD_OK)
 		{
 			sys_mutex_unlock_exclusive(&a->machine_lock);
@@ -1115,10 +1193,18 @@ static void step_say_cpu(ui_agent_result* r, const c64_debug_snapshot* s, int64_
 	app8_say(r, line);
 }
 
-/* The cycles a cap allows: the argument's, or a number of frames'. */
-static int32_t step_cap(const ui_agent_call* call, int32_t frames)
+/* The cycles a cap allows: the argument's, or a number of frames'. False, with why in error, when the argument is not a count of
+   cycles. */
+static bool step_cap(const ui_agent_call* call, int32_t frames, int32_t* cap, char* error, size_t error_cap)
 {
-	return (int32_t)arg_number(call, "max_cycles", (double)C64_PAL_CYCLES_PER_FRAME * frames);
+	int64_t value = 0;
+	if (!app8_arg_int(call, "max_cycles", 1, 10000000, (int64_t)C64_PAL_CYCLES_PER_FRAME * frames, &value, error,
+	                  error_cap))
+	{
+		return false;
+	}
+	*cap = (int32_t)value;
+	return true;
 }
 
 /* Runs the step asked for, with the machine held: false, with the words in error, where its arguments are wrong. */
@@ -1130,8 +1216,12 @@ static bool run_step_locked(app8_state* a, const ui_agent_call* call, step_mode 
 	{
 	case STEP_FRAMES:
 	{
-		const uint32_t frames = (uint32_t)arg_number(call, "frames", 1.0);
-		for (i = 0; i < frames; ++i)
+		int64_t frames = 0;
+		if (!app8_arg_int(call, "frames", 1, 3000, 1, &frames, error, error_cap))
+		{
+			return false;
+		}
+		for (i = 0; i < (uint32_t)frames; ++i)
 		{
 			app8_apply_joystick_locked();
 			*stop = c64_machine_exec_frame_debug(a->machine, i == 0);
@@ -1147,8 +1237,12 @@ static bool run_step_locked(app8_state* a, const ui_agent_call* call, step_mode 
 	}
 	case STEP_INSTRUCTIONS:
 	{
-		const uint32_t count = (uint32_t)arg_number(call, "instructions", 1.0);
-		for (i = 0; i < count; ++i)
+		int64_t count = 0;
+		if (!app8_arg_int(call, "instructions", 1, 100000, 1, &count, error, error_cap))
+		{
+			return false;
+		}
+		for (i = 0; i < (uint32_t)count; ++i)
 		{
 			*stop = c64_machine_step_instruction(a->machine);
 			if (c64_debug_event_stopped(*stop))
@@ -1160,37 +1254,69 @@ static bool run_step_locked(app8_state* a, const ui_agent_call* call, step_mode 
 		return true;
 	}
 	case STEP_OVER:
-		*stop = c64_machine_step_over(a->machine, step_cap(call, 10));
+	{
+		int32_t cap = 0;
+		if (!step_cap(call, 10, &cap, error, error_cap))
+		{
+			return false;
+		}
+		*stop = c64_machine_step_over(a->machine, cap);
 		app8_discard_audio_locked();
 		return true;
+	}
 	case STEP_OUT:
-		*stop = c64_machine_step_out(a->machine, step_cap(call, 10));
+	{
+		int32_t cap = 0;
+		if (!step_cap(call, 10, &cap, error, error_cap))
+		{
+			return false;
+		}
+		*stop = c64_machine_step_out(a->machine, cap);
 		app8_discard_audio_locked();
 		return true;
+	}
 	case STEP_RASTER:
+	{
+		int64_t raster = 0;
+		int32_t cap = 0;
 		if (!has(call, "raster"))
 		{
 			(void)snprintf(error, error_cap, "mode='raster' requires 'raster' (0..311).");
 			return false;
 		}
-		*stop = c64_machine_run_to_raster(a->machine, (uint16_t)arg_number(call, "raster", 0.0), step_cap(call, 2));
+		if (!app8_arg_int(call, "raster", 0, 311, 0, &raster, error, error_cap) ||
+		    !step_cap(call, 2, &cap, error, error_cap))
+		{
+			return false;
+		}
+		*stop = c64_machine_run_to_raster(a->machine, (uint16_t)raster, cap);
 		app8_discard_audio_locked();
 		return true;
+	}
 	case STEP_CYCLES:
-		*stop = c64_machine_exec_debug(a->machine, (int32_t)arg_number(call, "cycles", 1.0), true);
+	{
+		int64_t cycles = 0;
+		if (!app8_arg_int(call, "cycles", 1, 5000000, 1, &cycles, error, error_cap))
+		{
+			return false;
+		}
+		*stop = c64_machine_exec_debug(a->machine, (int32_t)cycles, true);
 		app8_discard_audio_locked();
 		return true;
+	}
 	case STEP_UNTIL:
 	{
 		char expr[APP8_EXPR];
 		uint16_t target = 0;
 		uint32_t id;
-		if (!app8_arg_address(call, "until", &target, expr, sizeof expr, error, error_cap))
+		int32_t cap = 0;
+		if (!app8_arg_address(call, "until", &target, expr, sizeof expr, error, error_cap) ||
+		    !step_cap(call, 20, &cap, error, error_cap))
 		{
 			return false;
 		}
 		id = app8_add_breakpoint_locked(target, true, 0);
-		*stop = c64_machine_exec_debug(a->machine, step_cap(call, 20), true);
+		*stop = c64_machine_exec_debug(a->machine, cap, true);
 		if (id != 0)
 		{
 			(void)c64_machine_remove_breakpoint(a->machine, id);
@@ -1235,6 +1361,7 @@ void app8_tool_step(void* ctx, ui_agent_call* call)
 	c64_debug_event stop;
 	c64_debug_snapshot state;
 	uint32_t frames_run = 0;
+	uint32_t was_paused;
 	int64_t start_cycles;
 	int64_t cycles_run;
 	char error[APP8_ERROR];
@@ -1244,6 +1371,7 @@ void app8_tool_step(void* ctx, ui_agent_call* call)
 	(void)ctx;
 	memset(&stop, 0, sizeof stop);
 	memset(&state, 0, sizeof state);
+	was_paused = sys_atomic_load_u32(&a->paused);
 	sys_atomic_store_u32(&a->paused, 1);
 	sys_mutex_lock_exclusive(&a->machine_lock);
 	start_cycles = c64_machine_cycles(a->machine);
@@ -1270,6 +1398,8 @@ void app8_tool_step(void* ctx, ui_agent_call* call)
 	sys_mutex_unlock_exclusive(&a->machine_lock);
 	if (!ok)
 	{
+		/* A step that did not run leaves the machine as it was, running or paused. */
+		sys_atomic_store_u32(&a->paused, was_paused);
 		fail(r, error);
 		return;
 	}
@@ -1407,16 +1537,6 @@ static txt_json_node member(const txt_json* doc, txt_json_node object, const cha
 	return txt_json_find(doc, object, cstr(key));
 }
 
-static int64_t member_int(const txt_json* doc, txt_json_node object, const char* key, int64_t fallback)
-{
-	const txt_json_node v = member(doc, object, key);
-	if (v == TXT_JSON_NONE || txt_json_kind_of(doc, v) != TXT_JSON_NUMBER)
-	{
-		return fallback;
-	}
-	return app8_whole(txt_json_get_double(doc, v), INT64_MIN, INT64_MAX);
-}
-
 static bool member_flag(const txt_json* doc, txt_json_node object, const char* key, bool fallback)
 {
 	const txt_json_node v = member(doc, object, key);
@@ -1437,141 +1557,223 @@ static bool member_flag(const txt_json* doc, txt_json_node object, const char* k
 	return fallback;
 }
 
-/* A JSON array of direction names as joystick lines. */
-static uint8_t node_joystick(const txt_json* doc, txt_json_node array)
+/* A JSON array of direction names as joystick lines: false, with why in error, when it is not an array of directions. */
+static bool node_joystick(const txt_json* doc, txt_json_node array, uint8_t* bits, char* error, size_t error_cap)
 {
 	dd_string names[8];
-	size_t count = 0;
+	size_t count;
 	size_t i;
 	if (txt_json_kind_of(doc, array) != TXT_JSON_ARRAY)
 	{
-		return 0;
+		(void)snprintf(error, error_cap, "directions must be a JSON array of direction names.");
+		return false;
 	}
-	for (i = 0; i < txt_json_element_count(doc, array) && count < 8; ++i)
+	count = txt_json_element_count(doc, array);
+	if (!app8_check_limit(count, 8, "directions", error, error_cap))
+	{
+		return false;
+	}
+	for (i = 0; i < count; ++i)
 	{
 		const txt_json_node d = txt_json_element(doc, array, i);
-		if (txt_json_kind_of(doc, d) == TXT_JSON_STRING)
+		if (txt_json_kind_of(doc, d) != TXT_JSON_STRING)
 		{
-			names[count++] = txt_json_string(doc, d);
+			(void)snprintf(error, error_cap, "Each direction must be a name: up, down, left, right or fire.");
+			return false;
 		}
+		names[i] = txt_json_string(doc, d);
 	}
-	return joystick_bits(dd_view_string_make(names, count));
+	return joystick_bits(dd_view_string_make(names, count), bits, error, error_cap);
 }
 
+/* A JSON array of direction names as joystick lines: false, with why in error, when it is not an array of directions. */
 static bool script_inputs(app8_state* a, const ui_agent_call* call, script* s, char* error, size_t error_cap)
 {
-	const txt_json* doc = app8_arg_tree(call, "inputs");
+	const txt_json* doc;
 	txt_json_node root;
+	size_t count;
 	size_t i;
 	bool ok = true;
+	if (!app8_arg_array(call, "inputs", &doc, error, error_cap))
+	{
+		return false;
+	}
 	if (doc == NULL)
 	{
 		return true;
 	}
 	root = txt_json_root(doc);
-	if (txt_json_kind_of(doc, root) == TXT_JSON_ARRAY)
+	count = txt_json_element_count(doc, root);
+	ok = app8_check_limit(count, SCRIPT_INPUTS, "inputs", error, error_cap);
+	if (ok)
 	{
-		const size_t count = txt_json_element_count(doc, root);
-		s->inputs = (script_input*)dd_arena_array(&a->scratch, count < SCRIPT_INPUTS ? count : SCRIPT_INPUTS,
-		                                          sizeof(script_input), _Alignof(script_input));
-		for (i = 0; i < count && i < SCRIPT_INPUTS && s->inputs != NULL && ok; ++i)
+		s->inputs = (script_input*)dd_arena_array(&a->scratch, count, sizeof(script_input), _Alignof(script_input));
+		if (s->inputs == NULL && count != 0)
 		{
-			const txt_json_node item = txt_json_element(doc, root, i);
-			script_input* in = &s->inputs[s->input_count];
-			txt_json_node key;
-			memset(in, 0, sizeof *in);
-			in->frame = member_int(doc, item, "frame", 0);
-			if (member(doc, item, "directions") != TXT_JSON_NONE)
-			{
-				in->has_joy = true;
-				in->port = member_int(doc, item, "port", 2) == 1 ? 1u : 2u;
-				in->joy = node_joystick(doc, member(doc, item, "directions"));
-			}
-			key = member(doc, item, "key");
-			if (key != TXT_JSON_NONE && txt_json_kind_of(doc, key) == TXT_JSON_STRING)
-			{
-				const dd_string name = txt_json_string(doc, key);
-				c64_key k;
-				in->pressed = member_flag(doc, item, "pressed", true);
-				if (txt_icmp(name, cstr("restore")) == 0)
-				{
-					in->restore = true;
-				}
-				else if (key_named(name, &k))
-				{
-					in->has_key = true;
-					in->key = (uint32_t)k;
-				}
-				else
-				{
-					(void)snprintf(error, error_cap, "Unknown C64 key name '%.*s'.", (int)name.len,
-					               (const char*)name.p);
-					ok = false;
-				}
-			}
-			s->input_count += 1;
+			(void)snprintf(error, error_cap, "Out of memory.");
+			ok = false;
 		}
+	}
+	for (i = 0; i < count && ok; ++i)
+	{
+		const txt_json_node item = txt_json_element(doc, root, i);
+		script_input* in = &s->inputs[s->input_count];
+		txt_json_node key;
+		int64_t frame = 0;
+		int64_t port = 2;
+		memset(in, 0, sizeof *in);
+		ok = app8_node_int(doc, member(doc, item, "frame"), 0, INT64_C(1) << 40, "frame", &frame, error, error_cap);
+		if (ok && member(doc, item, "port") != TXT_JSON_NONE)
+		{
+			ok = app8_node_int(doc, member(doc, item, "port"), 1, 2, "port", &port, error, error_cap);
+		}
+		if (!ok)
+		{
+			break;
+		}
+		in->frame = frame;
+		in->port = (uint32_t)port;
+		if (member(doc, item, "directions") != TXT_JSON_NONE)
+		{
+			in->has_joy = true;
+			ok = node_joystick(doc, member(doc, item, "directions"), &in->joy, error, error_cap);
+		}
+		key = member(doc, item, "key");
+		if (ok && key != TXT_JSON_NONE)
+		{
+			const dd_string name = txt_json_kind_of(doc, key) == TXT_JSON_STRING ? txt_json_string(doc, key)
+			                                                                     : dd_string_make(NULL, 0);
+			c64_key k;
+			in->pressed = member_flag(doc, item, "pressed", true);
+			if (txt_json_kind_of(doc, key) != TXT_JSON_STRING)
+			{
+				(void)snprintf(error, error_cap, "key must be a C64 key name.");
+				ok = false;
+			}
+			else if (txt_icmp(name, cstr("restore")) == 0)
+			{
+				in->restore = true;
+			}
+			else if (key_named(name, &k))
+			{
+				in->has_key = true;
+				in->key = (uint32_t)k;
+			}
+			else
+			{
+				(void)snprintf(error, error_cap, "Unknown C64 key name '%.*s'.", (int)name.len, (const char*)name.p);
+				ok = false;
+			}
+		}
+		s->input_count += 1;
 	}
 	app8_tree_free(doc);
 	return ok;
 }
 
+/* One poke, read into s with each part checked before anything of it is kept: its frame, target, space and bytes, each byte a
+   whole number from 0 to 255, and no byte past $FFFF. */
+static bool script_poke_read(const txt_json* doc, txt_json_node item, script* s, char* error, size_t error_cap)
+{
+	const txt_json_node space = member(doc, item, "space");
+	const txt_json_node bytes = member(doc, item, "bytes");
+	script_poke* p = &s->pokes[s->poke_count];
+	char expr[APP8_EXPR];
+	c64_memory_space sp = C64_MEMORY_RAM;
+	int64_t frame = 0;
+	size_t n;
+	size_t b;
+	memset(p, 0, sizeof *p);
+	if (!app8_node_int(doc, member(doc, item, "frame"), 0, INT64_C(1) << 40, "frame", &frame, error, error_cap) ||
+	    !app8_node_address(doc, member(doc, item, "target"), &p->address, expr, sizeof expr, error, error_cap))
+	{
+		return false;
+	}
+	if (space != TXT_JSON_NONE &&
+	    (txt_json_kind_of(doc, space) != TXT_JSON_STRING || !app8_parse_space(txt_json_string(doc, space), &sp)))
+	{
+		(void)snprintf(error, error_cap, "Unknown memory space.");
+		return false;
+	}
+	if (bytes == TXT_JSON_NONE || txt_json_kind_of(doc, bytes) != TXT_JSON_ARRAY ||
+	    txt_json_element_count(doc, bytes) == 0)
+	{
+		(void)snprintf(error, error_cap, "bytes must be a JSON array of at least one byte.");
+		return false;
+	}
+	n = txt_json_element_count(doc, bytes);
+	if ((size_t)p->address + n > 0x10000u)
+	{
+		(void)snprintf(error, error_cap, "A poke writes past $FFFF: its target and bytes must lie in $0000-$FFFF.");
+		return false;
+	}
+	p->frame = frame;
+	p->space = (uint32_t)sp;
+	p->repeat = member_flag(doc, item, "repeat", false);
+	if (s->bytes == NULL || s->byte_count > SCRIPT_POKE_BYTES - n)
+	{
+		(void)snprintf(error, error_cap, "The poke byte storage does not have room for every byte.");
+		return false;
+	}
+	p->first = s->byte_count;
+	p->count = (uint32_t)n;
+	for (b = 0; b < n; ++b)
+	{
+		uint8_t value = 0;
+		if (!app8_node_byte(doc, txt_json_element(doc, bytes, b), "Each poke byte", &value, error, error_cap))
+		{
+			return false;
+		}
+		s->bytes[s->byte_count++] = value;
+	}
+	s->poke_count += 1;
+	return true;
+}
+
 static bool script_pokes(app8_state* a, const ui_agent_call* call, script* s, char* error, size_t error_cap)
 {
-	const txt_json* doc = app8_arg_tree(call, "pokes");
+	const txt_json* doc;
 	txt_json_node root;
+	size_t count;
+	size_t total = 0;
 	size_t i;
-	bool ok = true;
+	bool ok;
+	if (!app8_arg_array(call, "pokes", &doc, error, error_cap))
+	{
+		return false;
+	}
 	if (doc == NULL)
 	{
 		return true;
 	}
 	root = txt_json_root(doc);
-	s->pokes = (script_poke*)dd_arena_array(&a->scratch, SCRIPT_POKES, sizeof(script_poke), _Alignof(script_poke));
-	s->bytes = (uint8_t*)dd_arena_alloc(&a->scratch, SCRIPT_POKE_BYTES, 1);
-	if (txt_json_kind_of(doc, root) == TXT_JSON_ARRAY && s->pokes != NULL && s->bytes != NULL)
+	count = txt_json_element_count(doc, root);
+	/* The bytes are counted before any is kept, so the room they need is known and refused whole if it is too much. */
+	for (i = 0; i < count; ++i)
 	{
-		for (i = 0; i < txt_json_element_count(doc, root) && s->poke_count < SCRIPT_POKES && ok; ++i)
+		const txt_json_node bytes = member(doc, txt_json_element(doc, root, i), "bytes");
+		if (bytes != TXT_JSON_NONE && txt_json_kind_of(doc, bytes) == TXT_JSON_ARRAY)
 		{
-			const txt_json_node item = txt_json_element(doc, root, i);
-			const txt_json_node space = member(doc, item, "space");
-			const txt_json_node bytes = member(doc, item, "bytes");
-			script_poke* p = &s->pokes[s->poke_count];
-			char expr[APP8_EXPR];
-			c64_memory_space sp = C64_MEMORY_RAM;
-			size_t b;
-			memset(p, 0, sizeof *p);
-			p->frame = member_int(doc, item, "frame", 0);
-			if (!app8_node_address(doc, member(doc, item, "target"), &p->address, expr, sizeof expr, error, error_cap))
-			{
-				ok = false;
-				break;
-			}
-			if (space != TXT_JSON_NONE && txt_json_kind_of(doc, space) == TXT_JSON_STRING &&
-			    !app8_parse_space(txt_json_string(doc, space), &sp))
-			{
-				(void)snprintf(error, error_cap, "Unknown memory space.");
-				ok = false;
-				break;
-			}
-			p->space = (uint32_t)sp;
-			p->repeat = member_flag(doc, item, "repeat", false);
-			p->first = s->byte_count;
-			if (bytes != TXT_JSON_NONE && txt_json_kind_of(doc, bytes) == TXT_JSON_ARRAY)
-			{
-				for (b = 0; b < txt_json_element_count(doc, bytes) && s->byte_count < SCRIPT_POKE_BYTES; ++b)
-				{
-					const txt_json_node v = txt_json_element(doc, bytes, b);
-					const bool number = txt_json_kind_of(doc, v) == TXT_JSON_NUMBER;
-					s->bytes[s->byte_count++] = (uint8_t)(number ? app8_whole(txt_json_get_double(doc, v), INT64_MIN,
-					                                                          INT64_MAX) &
-					                                                   0xFF
-					                                             : 0);
-				}
-			}
-			p->count = s->byte_count - p->first;
-			s->poke_count += 1;
+			total += txt_json_element_count(doc, bytes);
 		}
+	}
+	ok = app8_check_limit(count, SCRIPT_POKES, "pokes", error, error_cap) &&
+	     app8_check_limit(total, SCRIPT_POKE_BYTES, "poke bytes", error, error_cap);
+	if (ok)
+	{
+		s->pokes = count != 0
+		               ? (script_poke*)dd_arena_array(&a->scratch, count, sizeof(script_poke), _Alignof(script_poke))
+		               : NULL;
+		s->bytes = total != 0 ? (uint8_t*)dd_arena_alloc(&a->scratch, total, 1) : NULL;
+		if ((count != 0 && s->pokes == NULL) || (total != 0 && s->bytes == NULL))
+		{
+			(void)snprintf(error, error_cap, "Out of memory.");
+			ok = false;
+		}
+	}
+	for (i = 0; i < count && ok; ++i)
+	{
+		ok = script_poke_read(doc, txt_json_element(doc, root, i), s, error, error_cap);
 	}
 	app8_tree_free(doc);
 	return ok;
@@ -1579,26 +1781,29 @@ static bool script_pokes(app8_state* a, const ui_agent_call* call, script* s, ch
 
 static bool script_probes(const ui_agent_call* call, script* s, char* error, size_t error_cap)
 {
-	const txt_json* doc = app8_arg_tree(call, "probes");
+	const txt_json* doc;
 	txt_json_node root;
+	size_t count;
 	size_t i;
-	bool ok = true;
+	bool ok;
+	if (!app8_arg_array(call, "probes", &doc, error, error_cap))
+	{
+		return false;
+	}
 	if (doc == NULL)
 	{
 		return true;
 	}
 	root = txt_json_root(doc);
-	if (txt_json_kind_of(doc, root) == TXT_JSON_ARRAY)
+	count = txt_json_element_count(doc, root);
+	ok = app8_check_limit(count, SCRIPT_PROBES, "probes", error, error_cap);
+	for (i = 0; i < count && ok; ++i)
 	{
-		for (i = 0; i < txt_json_element_count(doc, root) && s->probe_count < SCRIPT_PROBES; ++i)
+		script_probe* p = &s->probes[s->probe_count];
+		ok = app8_node_address(doc, txt_json_element(doc, root, i), &p->address, p->label, sizeof p->label, error,
+		                       error_cap);
+		if (ok)
 		{
-			script_probe* p = &s->probes[s->probe_count];
-			if (!app8_node_address(doc, txt_json_element(doc, root, i), &p->address, p->label, sizeof p->label, error,
-			                       error_cap))
-			{
-				ok = false;
-				break;
-			}
 			s->probe_count += 1;
 		}
 	}
@@ -1608,8 +1813,12 @@ static bool script_probes(const ui_agent_call* call, script* s, char* error, siz
 
 static bool script_read(app8_state* a, const ui_agent_call* call, script* s, char* error, size_t error_cap)
 {
+	int64_t frames = 1;
+	int64_t every = 1;
 	memset(s, 0, sizeof *s);
-	if (!script_inputs(a, call, s, error, error_cap) || !script_pokes(a, call, s, error, error_cap) ||
+	if (!app8_arg_int(call, "frames", 1, 30000, 1, &frames, error, error_cap) ||
+	    !app8_arg_int(call, "probe_every", 1, 1000, 1, &every, error, error_cap) ||
+	    !script_inputs(a, call, s, error, error_cap) || !script_pokes(a, call, s, error, error_cap) ||
 	    !script_probes(call, s, error, error_cap))
 	{
 		return false;
@@ -1648,7 +1857,8 @@ static void script_frame_locked(app8_state* a, const script* s, int64_t f)
 		}
 		if (in->has_joy)
 		{
-			sys_atomic_store_u32(in->port == 1 ? &a->agent_joy1 : &a->agent_joy2, in->joy);
+			a->joy_script[in->port - 1] = in->joy;
+			app8_publish_agent_joy();
 		}
 		if (in->restore)
 		{
@@ -1930,6 +2140,7 @@ typedef struct script_run
 	bool stopped_by_text;
 	bool profiled;
 	uint32_t sample_count;
+	uint32_t samples_dropped; /* the samples the probes made once SCRIPT_SAMPLES were kept, reported rather than lost */
 	int64_t sample_frames[SCRIPT_SAMPLES];
 	uint8_t* samples; /* SCRIPT_SAMPLES rows of probe_count values */
 	uint8_t final_values[SCRIPT_PROBES];
@@ -1984,7 +2195,7 @@ static void script_execute_locked(app8_state* a, const ui_agent_call* call, cons
 		app8_discard_audio_locked();
 		run->frames_run += 1;
 		run->profile_frames += active ? 1u : 0u;
-		if (s->probe_count != 0 && run->sample_count < SCRIPT_SAMPLES && run->samples != NULL)
+		if (s->probe_count != 0 && run->samples != NULL)
 		{
 			uint8_t now[SCRIPT_PROBES];
 			bool want;
@@ -1994,7 +2205,11 @@ static void script_execute_locked(app8_state* a, const ui_agent_call* call, cons
 			}
 			want = every ? probe_every > 0 && f % probe_every == 0
 			             : !have_last || memcmp(now, last, s->probe_count) != 0;
-			if (want)
+			if (want && run->sample_count == SCRIPT_SAMPLES)
+			{
+				run->samples_dropped += 1;
+			}
+			else if (want)
 			{
 				run->sample_frames[run->sample_count] = f;
 				memcpy(run->samples + (size_t)run->sample_count * s->probe_count, now, s->probe_count);
@@ -2067,6 +2282,13 @@ static void write_probes(ui_agent_result* r, txt_json_writer* j, const script* s
 		txt_json_writer_end_object(j);
 	}
 	txt_json_writer_end_array(j);
+	app8_json_int(j, "samples_dropped", run->samples_dropped);
+	if (run->samples_dropped != 0)
+	{
+		(void)snprintf(line, sizeof line, "\nSamples: %" PRIu32 " more not kept (the probes keep %d).",
+		               run->samples_dropped, (int)SCRIPT_SAMPLES);
+		app8_say(r, line);
+	}
 }
 
 void app8_tool_run_script(void* ctx, ui_agent_call* call)
@@ -2076,7 +2298,7 @@ void app8_tool_run_script(void* ctx, ui_agent_call* call)
 	const dd_arena_mark mark = dd_arena_save(&a->scratch);
 	const bool pause_after = ui_agent_arg_flag(call, cstr("pause_after"), true);
 	const double top_arg = arg_number(call, "profile_top", 20.0);
-	const uint32_t top = top_arg >= 1.0 ? (uint32_t)top_arg : 20u;
+	const uint32_t top = top_arg >= 1.0 ? (uint32_t)app8_whole(top_arg, 1, 100) : 20u;
 	script* s = (script*)dd_arena_alloc(&a->scratch, sizeof(script), _Alignof(script));
 	script_run* run = (script_run*)dd_arena_alloc(&a->scratch, sizeof(script_run), _Alignof(script_run));
 	char error[APP8_ERROR];
@@ -2102,6 +2324,12 @@ void app8_tool_run_script(void* ctx, ui_agent_call* call)
 	if (s->probe_count != 0)
 	{
 		run->samples = (uint8_t*)dd_arena_alloc(&a->scratch, (size_t)SCRIPT_SAMPLES * s->probe_count, 1);
+		if (run->samples == NULL)
+		{
+			dd_arena_restore(&a->scratch, mark);
+			fail(r, "Out of memory.");
+			return;
+		}
 	}
 	sys_atomic_store_u32(&a->paused, 1);
 	t0 = sys_monotonic_ns();

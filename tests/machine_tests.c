@@ -751,6 +751,24 @@ static void test_rgcd(dd_test* t)
 	c64_test_bytes_free(t, &crt);
 }
 
+/* A CRT header's line bytes are levels: any byte but 0 holds the line high, as VICE reads them, so /GAME = 2 with /EXROM
+   low is an 8K cartridge. */
+static void test_crt_line_levels(dd_test* t)
+{
+	static const test_chip chips[] = {{0, 0x8000, 0x2000, 0x80}};
+	c64_test_bytes crt = make_crt(t, 0, 0, 2, chips, sizeof chips / sizeof chips[0]);
+	c64_machine* m = crt.p != NULL ? c64_test_machine(t) : NULL;
+	if (m != NULL)
+	{
+		(void)dd_test_expect(t,
+		                     c64_machine_load_crt(m, c64_test_bytes_view(crt)) == DD_OK &&
+		                         c64_state_ram_read(&m->st, 0x8000) == 0x80 && m->st.cart.game == 1,
+		                     "a CRT whose /GAME byte is 2 loads as 8K, its ROM mapped", __FILE__, __LINE__);
+		c64_test_free(t, m);
+	}
+	c64_test_bytes_free(t, &crt);
+}
+
 /* The RAM under $D000-$DFFF keeps what a program writes there without touching the chips. */
 static void test_ram_under_io(dd_test* t)
 {
@@ -892,6 +910,7 @@ static const dd_test_case cases[] = {
 	{"westermann", test_westermann},
 	{"zaxxon", test_zaxxon},
 	{"rgcd", test_rgcd},
+	{"crt_line_levels", test_crt_line_levels},
 	{"ram_under_io", test_ram_under_io},
 	{"external_irq", test_external_irq},
 };

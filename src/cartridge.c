@@ -45,7 +45,9 @@ void c64_cart_clear(c64_cartridge* c)
 bool c64_cart_fits(const c64_cartridge* c, uint64_t image_len)
 {
 	if (c->chip_count > (uint32_t)C64_CART_MAX_CHIPS || c->roml_index < -1 || c->romh_index < -1 ||
-	    c->roml_index >= (int32_t)c->chip_count || c->romh_index >= (int32_t)c->chip_count || c->name_len > 32)
+	    c->roml_index >= (int32_t)c->chip_count || c->romh_index >= (int32_t)c->chip_count || c->name_len > 32 ||
+	    (uint32_t)c->exrom > 1 || (uint32_t)c->game > 1 || (uint32_t)c->header_exrom > 1 ||
+	    (uint32_t)c->header_game > 1)
 	{
 		return false;
 	}
@@ -173,8 +175,10 @@ dd_status c64_cart_load(c64_machine_state* s, dd_view_u8 image)
 	   cartridge, and the program running from it, untouched. */
 	c64_cart_clear(&parsed);
 	parsed.hw_type = be16(image, 0x16);
-	parsed.exrom = c64_view_u8_at(image, 0x18);
-	parsed.game = c64_view_u8_at(image, 0x19);
+	/* Each line is high (1) or pulled low (0). Any nonzero byte reads as high, as VICE takes it, so that the memory map
+	   and the cartridge's own mapping agree on what the line is. */
+	parsed.exrom = c64_view_u8_at(image, 0x18) != 0 ? 1 : 0;
+	parsed.game = c64_view_u8_at(image, 0x19) != 0 ? 1 : 0;
 	parsed.header_exrom = parsed.exrom;
 	parsed.header_game = parsed.game;
 

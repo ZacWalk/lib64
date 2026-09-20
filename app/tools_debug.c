@@ -32,16 +32,6 @@ static dd_string arg_text(const ui_agent_call* call, const char* name, const cha
 	return ui_agent_arg_text(call, cstr(name), fallback != NULL ? cstr(fallback) : none);
 }
 
-static double arg_number(const ui_agent_call* call, const char* name, double fallback)
-{
-	double value = fallback;
-	if (!ui_agent_arg_number(call, cstr(name), &value))
-	{
-		return fallback;
-	}
-	return value;
-}
-
 static bool has(const ui_agent_call* call, const char* name)
 {
 	return ui_agent_arg_has(call, cstr(name));
@@ -134,8 +124,12 @@ static void disassemble_at_locked(app8_state* a, uint16_t address, c64_disassemb
 
 static bool debug_read_locked(app8_state* a, const ui_agent_call* call, debug_reading* d, char* error, size_t error_cap)
 {
-	const uint32_t lines = (uint32_t)arg_number(call, "disasm_lines", 12.0);
+	int64_t lines = C64_DISASSEMBLY_LINES;
 	uint32_t i;
+	if (!app8_arg_int(call, "disasm_lines", 1, 64, C64_DISASSEMBLY_LINES, &lines, error, error_cap))
+	{
+		return false;
+	}
 	c64_machine_capture_debug(a->machine, &d->state);
 	d->last_stop = a->last_stop;
 	if (has(call, "symbol"))
@@ -150,8 +144,23 @@ static bool debug_read_locked(app8_state* a, const ui_agent_call* call, debug_re
 	}
 	else if (has(call, "address"))
 	{
-		d->memory_address = (uint16_t)arg_number(call, "address", 0.0);
+		int64_t address = 0;
+		if (!app8_arg_int(call, "address", 0, 0xFFFF, 0, &address, error, error_cap))
+		{
+			return false;
+		}
+		d->memory_address = (uint16_t)address;
 		d->want_memory = true;
+	}
+	/* A length the call leaves out stops at the end of memory; one it gives must fit. */
+	if (d->want_memory && !has(call, "length") && (uint32_t)d->memory_address + d->length > 0x10000u)
+	{
+		d->length = 0x10000u - (uint32_t)d->memory_address;
+	}
+	if (d->want_memory && (uint32_t)d->memory_address + d->length > 0x10000u)
+	{
+		(void)snprintf(error, error_cap, "The peek runs past $FFFF: use a shorter length or a lower address.");
+		return false;
 	}
 	if (d->want_memory && d->memory != NULL)
 	{
@@ -583,8 +592,8 @@ void app8_tool_debug(void* ctx, ui_agent_call* call)
 	ui_agent_result* r = ui_agent_call_result(call);
 	const dd_arena_mark mark = dd_arena_save(&a->scratch);
 	debug_reading* d = (debug_reading*)dd_arena_alloc(&a->scratch, sizeof(debug_reading), _Alignof(debug_reading));
-	const double length = arg_number(call, "length", 64.0);
-	const double trace_limit = arg_number(call, "trace_limit", 32.0);
+	int64_t length = 64;
+	int64_t trace_limit = 32;
 	char error[APP8_ERROR];
 	char line[400];
 	char flags[9];
@@ -606,7 +615,14 @@ void app8_tool_debug(void* ctx, ui_agent_call* call)
 		fail(r, "Unknown memory space.");
 		return;
 	}
-	d->length = length >= 1.0 && length <= 4096.0 ? (uint32_t)length : 64u;
+	if (!app8_arg_int(call, "length", 1, 4096, 64, &length, error, sizeof error) ||
+	    !app8_arg_int(call, "trace_limit", 1, 256, 32, &trace_limit, error, sizeof error))
+	{
+		dd_arena_restore(&a->scratch, mark);
+		fail(r, error);
+		return;
+	}
+	d->length = (uint32_t)length;
 	d->memory = (uint8_t*)dd_arena_alloc(&a->scratch, d->length, 1);
 	sys_mutex_lock_exclusive(&a->machine_lock);
 	ok = debug_read_locked(a, call, d, error, sizeof error);
@@ -653,7 +669,7 @@ void app8_tool_debug(void* ctx, ui_agent_call* call)
 	}
 	if (ui_agent_arg_flag(call, cstr("trace"), false))
 	{
-		debug_trace(r, j, d, trace_limit >= 1.0 ? (size_t)trace_limit : 32);
+		debug_trace(r, j, d, (size_t)trace_limit);
 	}
 	if (ui_agent_arg_flag(call, cstr("screen_dump"), false))
 	{
@@ -686,147 +702,185 @@ static int32_t memory_snapshot_named(const app8_state* a, const char* name)
 	return -1;
 }
 
-static bool memory_writes_locked(app8_state* a, const ui_agent_call* call, uint32_t* written, char* error,
-                                 size_t error_cap)
+/* Walks the writes c64_memory was given. With apply false, it checks every write before any changes: the target, the space,
+   each byte a whole number from 0 to 255, and no byte past $FFFF. With apply true it pokes them, which the checks have proved
+   cannot fail. A bad write leaves the machine as it was. */
+static bool memory_writes_walk(app8_state* a, const ui_agent_call* call, bool apply, uint32_t* written, char* error,
+                               size_t error_cap)
 {
-	const txt_json* doc = app8_arg_tree(call, "writes");
+	const txt_json* doc;
 	txt_json_node root;
 	size_t i;
-	bool ok = true;
+	bool ok;
+	if (!app8_arg_array(call, "writes", &doc, error, error_cap))
+	{
+		return false;
+	}
 	if (doc == NULL)
 	{
 		return true;
 	}
 	root = txt_json_root(doc);
-	if (txt_json_kind_of(doc, root) == TXT_JSON_ARRAY)
+	ok = true;
+	for (i = 0; i < txt_json_element_count(doc, root) && ok; ++i)
 	{
-		for (i = 0; i < txt_json_element_count(doc, root) && ok; ++i)
+		const txt_json_node w = txt_json_element(doc, root, i);
+		const txt_json_node space_node = txt_json_find(doc, w, cstr("space"));
+		const txt_json_node bytes = txt_json_find(doc, w, cstr("bytes"));
+		c64_memory_space space = C64_MEMORY_RAM;
+		char expr[APP8_EXPR];
+		uint16_t address = 0;
+		size_t count;
+		size_t b;
+		if (txt_json_kind_of(doc, w) != TXT_JSON_OBJECT)
 		{
-			const txt_json_node w = txt_json_element(doc, root, i);
-			const txt_json_node space_node = txt_json_find(doc, w, cstr("space"));
-			const txt_json_node bytes = txt_json_find(doc, w, cstr("bytes"));
-			c64_memory_space space = C64_MEMORY_RAM;
-			char expr[APP8_EXPR];
-			uint16_t address = 0;
-			size_t b;
-			if (!app8_node_address(doc, txt_json_find(doc, w, cstr("target")), &address, expr, sizeof expr, error,
-			                       error_cap))
+			(void)snprintf(error, error_cap, "Each write is an object with a target and its bytes.");
+			ok = false;
+			break;
+		}
+		ok = app8_node_address(doc, txt_json_find(doc, w, cstr("target")), &address, expr, sizeof expr, error,
+		                       error_cap);
+		if (ok && space_node != TXT_JSON_NONE &&
+		    (txt_json_kind_of(doc, space_node) != TXT_JSON_STRING ||
+		     !app8_parse_space(txt_json_string(doc, space_node), &space)))
+		{
+			(void)snprintf(error, error_cap, "Unknown memory space.");
+			ok = false;
+		}
+		if (ok && (bytes == TXT_JSON_NONE || txt_json_kind_of(doc, bytes) != TXT_JSON_ARRAY ||
+		           txt_json_element_count(doc, bytes) == 0))
+		{
+			(void)snprintf(error, error_cap, "A write's bytes are a JSON array of at least one byte.");
+			ok = false;
+		}
+		if (!ok)
+		{
+			break;
+		}
+		count = txt_json_element_count(doc, bytes);
+		if ((size_t)address + count > 0x10000u)
+		{
+			(void)snprintf(error, error_cap, "A write runs past $FFFF: its target and bytes must lie in $0000-$FFFF.");
+			ok = false;
+			break;
+		}
+		for (b = 0; b < count && ok; ++b)
+		{
+			uint8_t value = 0;
+			ok = app8_node_byte(doc, txt_json_element(doc, bytes, b), "Each byte", &value, error, error_cap);
+			if (ok && apply)
 			{
-				ok = false;
-				break;
-			}
-			if (space_node != TXT_JSON_NONE && txt_json_kind_of(doc, space_node) == TXT_JSON_STRING &&
-			    !app8_parse_space(txt_json_string(doc, space_node), &space))
-			{
-				(void)snprintf(error, error_cap, "Unknown memory space.");
-				ok = false;
-				break;
-			}
-			if (bytes == TXT_JSON_NONE || txt_json_kind_of(doc, bytes) != TXT_JSON_ARRAY)
-			{
-				continue;
-			}
-			for (b = 0; b < txt_json_element_count(doc, bytes); ++b)
-			{
-				const txt_json_node v = txt_json_element(doc, bytes, b);
-				const bool number = txt_json_kind_of(doc, v) == TXT_JSON_NUMBER;
-				const uint8_t value = (uint8_t)(number ? app8_whole(txt_json_get_double(doc, v), INT64_MIN, INT64_MAX) &
-				                                             0xFF
-				                                       : 0);
 				c64_machine_poke(a->machine, space, (uint16_t)(address + b), value);
-				*written += 1;
 			}
+		}
+		if (ok && apply)
+		{
+			*written += (uint32_t)count;
 		}
 	}
 	app8_tree_free(doc);
 	return ok;
 }
 
-static uint8_t register_byte(const txt_json* doc, txt_json_node object, const char* key, uint8_t fallback)
+/* The register edits c64_memory was given, read into *regs without changing the machine: a field that is not a whole number
+   from 0 to 255 or a PC that is not an address, and a registers argument that is not an object, are refused. */
+static bool memory_registers_read(const app8_state* a, const ui_agent_call* call, c64_cpu_registers* regs,
+                                  bool* updated, char* error, size_t error_cap)
 {
-	const txt_json_node v = txt_json_find(doc, object, cstr(key));
-	if (v == TXT_JSON_NONE || txt_json_kind_of(doc, v) != TXT_JSON_NUMBER)
-	{
-		return fallback;
-	}
-	return (uint8_t)(app8_whole(txt_json_get_double(doc, v), INT64_MIN, INT64_MAX) & 0xFF);
-}
-
-static bool memory_registers_locked(app8_state* a, const ui_agent_call* call, c64_cpu_registers* regs, bool* updated,
-                                    char* error, size_t error_cap)
-{
-	const txt_json* doc = app8_arg_tree(call, "registers");
+	static const char* const names[] = {"a", "x", "y", "sp", "status"};
+	uint8_t* const fields[] = {&regs->a, &regs->x, &regs->y, &regs->sp, &regs->status};
+	const txt_json* doc;
 	txt_json_node root;
 	txt_json_node pc;
+	bool ok = true;
+	size_t k;
 	*regs = c64_machine_registers(a->machine);
-	if (doc == NULL)
+	*updated = false;
+	if (!has(call, "registers"))
 	{
 		return true;
 	}
-	root = txt_json_root(doc);
-	if (txt_json_kind_of(doc, root) != TXT_JSON_OBJECT)
+	doc = app8_arg_tree(call, "registers");
+	if (doc == NULL || txt_json_kind_of(doc, txt_json_root(doc)) != TXT_JSON_OBJECT)
 	{
 		app8_tree_free(doc);
-		return true;
+		(void)snprintf(error, error_cap, "registers must be a JSON object.");
+		return false;
 	}
+	root = txt_json_root(doc);
 	pc = txt_json_find(doc, root, cstr("pc"));
 	if (pc != TXT_JSON_NONE)
 	{
 		char expr[APP8_EXPR];
-		if (!app8_node_address(doc, pc, &regs->pc, expr, sizeof expr, error, error_cap))
+		ok = app8_node_address(doc, pc, &regs->pc, expr, sizeof expr, error, error_cap);
+	}
+	for (k = 0; k < sizeof names / sizeof names[0] && ok; ++k)
+	{
+		const txt_json_node v = txt_json_find(doc, root, cstr(names[k]));
+		if (v != TXT_JSON_NONE)
 		{
-			app8_tree_free(doc);
-			return false;
+			ok = app8_node_byte(doc, v, names[k], fields[k], error, error_cap);
 		}
 	}
-	regs->a = register_byte(doc, root, "a", regs->a);
-	regs->x = register_byte(doc, root, "x", regs->x);
-	regs->y = register_byte(doc, root, "y", regs->y);
-	regs->sp = register_byte(doc, root, "sp", regs->sp);
-	regs->status = register_byte(doc, root, "status", regs->status);
-	c64_machine_set_registers(a->machine, *regs);
-	*updated = true;
+	*updated = ok;
 	app8_tree_free(doc);
-	return true;
+	return ok;
 }
 
-/* A named snapshot of a memory range, taken, replacing one of the name. Under machine_lock. */
-static bool memory_snapshot_take_locked(app8_state* a, const char* name, c64_memory_space space, uint16_t start,
-                                        uint32_t length, char* error, size_t error_cap)
+/* A memory snapshot's new bytes, allocated before the machine is changed, for the slot the name replaces or else the first
+   free slot. */
+typedef struct memory_snapshot_plan
 {
-	int32_t slot = memory_snapshot_named(a, name);
+	int32_t slot;
+	app8_bytes bytes;
+} memory_snapshot_plan;
+
+/* Plans a snapshot of length bytes under name. False, with why in error, when there is no slot or no memory for it; nothing
+   is changed either way. */
+static bool memory_snapshot_plan_make(app8_state* a, const char* name, uint32_t length, memory_snapshot_plan* plan,
+                                      char* error, size_t error_cap)
+{
 	uint32_t i;
-	if (slot < 0)
+	plan->slot = memory_snapshot_named(a, name);
+	if (plan->slot < 0)
 	{
-		for (i = 0; i < APP8_SNAPSHOTS && slot < 0; ++i)
+		for (i = 0; i < APP8_SNAPSHOTS && plan->slot < 0; ++i)
 		{
 			if (a->memory_snapshots[i].bytes.p == NULL)
 			{
-				slot = (int32_t)i;
+				plan->slot = (int32_t)i;
 			}
 		}
 	}
-	if (slot < 0)
+	if (plan->slot < 0)
 	{
 		(void)snprintf(error, error_cap, "Every memory snapshot slot is in use: clear one first.");
 		return false;
 	}
-	app8_free_bytes(&a->memory_snapshots[slot].bytes);
-	a->memory_snapshots[slot].bytes.p = (uint8_t*)dd_alloc(a->alloc, length);
-	if (a->memory_snapshots[slot].bytes.p == NULL)
+	plan->bytes.p = (uint8_t*)dd_alloc(a->alloc, length);
+	plan->bytes.len = length;
+	if (plan->bytes.p == NULL)
 	{
 		(void)snprintf(error, error_cap, "Out of memory.");
 		return false;
 	}
-	a->memory_snapshots[slot].bytes.len = length;
-	(void)snprintf(a->memory_snapshots[slot].name, sizeof a->memory_snapshots[slot].name, "%s", name);
-	a->memory_snapshots[slot].space = (uint32_t)space;
-	a->memory_snapshots[slot].start = start;
-	for (i = 0; i < length; ++i)
-	{
-		a->memory_snapshots[slot].bytes.p[i] = c64_machine_peek_space(a->machine, space, (uint16_t)(start + i));
-	}
 	return true;
+}
+
+/* Fills a planned snapshot from the machine, then installs it, freeing only then the bytes its slot held. Under machine_lock. */
+static void memory_snapshot_install_locked(app8_state* a, memory_snapshot_plan* plan, const char* name,
+                                           c64_memory_space space, uint16_t start)
+{
+	uint32_t i;
+	for (i = 0; i < plan->bytes.len; ++i)
+	{
+		plan->bytes.p[i] = c64_machine_peek_space(a->machine, space, (uint16_t)(start + i));
+	}
+	app8_free_bytes(&a->memory_snapshots[plan->slot].bytes);
+	a->memory_snapshots[plan->slot].bytes = plan->bytes;
+	(void)snprintf(a->memory_snapshots[plan->slot].name, sizeof a->memory_snapshots[plan->slot].name, "%s", name);
+	a->memory_snapshots[plan->slot].space = (uint32_t)space;
+	a->memory_snapshots[plan->slot].start = start;
 }
 
 void app8_tool_memory(void* ctx, ui_agent_call* call)
@@ -839,6 +893,7 @@ void app8_tool_memory(void* ctx, ui_agent_call* call)
 	char line[400];
 	char flags[9];
 	c64_cpu_registers regs;
+	memory_snapshot_plan plan;
 	byte_change changes[DIFF_SHOWN];
 	uint32_t change_count = 0;
 	uint32_t total_changes = 0;
@@ -846,24 +901,33 @@ void app8_tool_memory(void* ctx, ui_agent_call* call)
 	uint32_t snap_length = 0;
 	uint16_t snap_start = 0;
 	c64_memory_space snap_space = C64_MEMORY_RAM;
+	int32_t diff_slot = -1;
 	bool updated = false;
 	bool ok;
 	bool said = false;
 	txt_json_writer* j;
 	uint32_t i;
 	(void)ctx;
-	copy_text(name, sizeof name, arg_text(call, "diff_name", "default"));
+	if (!app8_copy_text(name, sizeof name, arg_text(call, "diff_name", "default"), "diff_name", error, sizeof error))
+	{
+		fail(r, error);
+		return;
+	}
 	memset(&regs, 0, sizeof regs);
+	memset(&plan, 0, sizeof plan);
 	error[0] = 0;
-	sys_mutex_lock_exclusive(&a->machine_lock);
-	ok = memory_writes_locked(a, call, &written, error, sizeof error) &&
-	     memory_registers_locked(a, call, &regs, &updated, error, sizeof error);
-	if (ok && is(action, "snapshot"))
+	/* What the call asks is checked before anything changes: a snapshot's length, space and range here, and the writes and
+	   registers under the lock. */
+	ok = true;
+	if (is(action, "snapshot"))
 	{
 		char expr[APP8_EXPR];
-		const double length = arg_number(call, "diff_length", 256.0);
-		snap_length = length >= 1.0 && length <= 65536.0 ? (uint32_t)length : 256u;
-		if (!app8_parse_space(arg_text(call, "diff_space", "ram"), &snap_space))
+		int64_t length = 256;
+		if (!app8_arg_int(call, "diff_length", 1, 65536, 256, &length, error, sizeof error))
+		{
+			ok = false;
+		}
+		else if (!app8_parse_space(arg_text(call, "diff_space", "ram"), &snap_space))
 		{
 			(void)snprintf(error, sizeof error, "Unknown diff_space.");
 			ok = false;
@@ -873,29 +937,63 @@ void app8_tool_memory(void* ctx, ui_agent_call* call)
 		{
 			ok = false;
 		}
-		else
+		else if (!has(call, "diff_length") && (uint32_t)snap_start + (uint32_t)length > 0x10000u)
 		{
-			ok = memory_snapshot_take_locked(a, name, snap_space, snap_start, snap_length, error, sizeof error);
+			length = (int64_t)(0x10000u - (uint32_t)snap_start);
 		}
+		else if ((uint32_t)snap_start + (uint32_t)length > 0x10000u)
+		{
+			(void)snprintf(error, sizeof error,
+			               "The snapshot runs past $FFFF: its start and length must lie in $0000-$FFFF.");
+			ok = false;
+		}
+		snap_length = (uint32_t)length;
+	}
+	sys_mutex_lock_exclusive(&a->machine_lock);
+	if (ok)
+	{
+		ok = memory_writes_walk(a, call, false, &written, error, sizeof error) &&
+		     memory_registers_read(a, call, &regs, &updated, error, sizeof error);
+	}
+	if (ok && is(action, "snapshot"))
+	{
+		ok = memory_snapshot_plan_make(a, name, snap_length, &plan, error, sizeof error);
 	}
 	else if (ok && is(action, "diff"))
 	{
-		const int32_t slot = memory_snapshot_named(a, name);
-		if (slot < 0)
+		diff_slot = memory_snapshot_named(a, name);
+		if (diff_slot < 0)
 		{
 			(void)snprintf(error, sizeof error, "No memory snapshot named '%s'.", name);
 			ok = false;
 		}
-		else
+	}
+	if (ok)
+	{
+		/* The writes and registers were checked just above, so applying them cannot fail. */
+		written = 0;
+		(void)memory_writes_walk(a, call, true, &written, error, sizeof error);
+		if (updated)
 		{
-			snap_space = (c64_memory_space)a->memory_snapshots[slot].space;
-			snap_start = a->memory_snapshots[slot].start;
-			snap_length = (uint32_t)a->memory_snapshots[slot].bytes.len;
+			c64_machine_set_registers(a->machine, regs);
+		}
+	}
+	if (ok && is(action, "snapshot"))
+	{
+		memory_snapshot_install_locked(a, &plan, name, snap_space, snap_start);
+	}
+	else if (ok && is(action, "diff"))
+	{
+		if (diff_slot >= 0)
+		{
+			snap_space = (c64_memory_space)a->memory_snapshots[diff_slot].space;
+			snap_start = a->memory_snapshots[diff_slot].start;
+			snap_length = (uint32_t)a->memory_snapshots[diff_slot].bytes.len;
 			for (i = 0; i < snap_length; ++i)
 			{
 				const uint16_t address = (uint16_t)(snap_start + i);
 				const uint8_t now = c64_machine_peek_space(a->machine, snap_space, address);
-				const uint8_t then = a->memory_snapshots[slot].bytes.p[i];
+				const uint8_t then = a->memory_snapshots[diff_slot].bytes.p[i];
 				if (now != then)
 				{
 					total_changes += 1;
@@ -1084,12 +1182,16 @@ static bool trap_add_breakpoint_locked(app8_state* a, const ui_agent_call* call,
 	char expr[APP8_EXPR];
 	uint16_t address = 0;
 	const bool temporary = ui_agent_arg_flag(call, cstr("temporary"), false);
-	const uint32_t ignore = (uint32_t)arg_number(call, "ignore_count", 0.0);
+	int64_t ignore = 0;
 	if (!app8_arg_address(call, "target", &address, expr, sizeof expr, error, error_cap))
 	{
 		return false;
 	}
-	*id = app8_add_breakpoint_locked(address, temporary, ignore);
+	if (!app8_arg_int(call, "ignore_count", 0, 1000000, 0, &ignore, error, error_cap))
+	{
+		return false;
+	}
+	*id = app8_add_breakpoint_locked(address, temporary, (uint32_t)ignore);
 	if (*id == 0)
 	{
 		(void)snprintf(error, error_cap, "The machine has no room for another breakpoint.");
@@ -1100,7 +1202,7 @@ static bool trap_add_breakpoint_locked(app8_state* a, const ui_agent_call* call,
 		app8_symbolic_bp* b = &a->bps[a->bp_count++];
 		memset(b, 0, sizeof *b);
 		b->id = *id;
-		b->ignore_count = ignore;
+		b->ignore_count = (uint32_t)ignore;
 		b->temporary = temporary;
 		(void)snprintf(b->expr, sizeof b->expr, "%s", expr);
 	}
@@ -1116,12 +1218,18 @@ static bool trap_add_watchpoint_locked(app8_state* a, const ui_agent_call* call,
 	char kind_text[24];
 	uint16_t start = 0;
 	uint16_t end = 0;
-	const double length_arg = arg_number(call, "length", 1.0);
-	const uint32_t length = length_arg >= 1.0 ? (uint32_t)length_arg : 1u;
+	int64_t length = 1;
+	int64_t match_value = 0;
 	const uint8_t kind = watch_kind_of(arg_text(call, "kind", "write"));
 	const bool has_match = has(call, "value");
-	const uint8_t match = (uint8_t)arg_number(call, "value", 0.0);
+	uint8_t match;
 	end_expr[0] = 0;
+	if (!app8_arg_int(call, "length", 1, 65536, 1, &length, error, error_cap) ||
+	    !app8_arg_int(call, "value", 0, 255, 0, &match_value, error, error_cap))
+	{
+		return false;
+	}
+	match = (uint8_t)match_value;
 	if (!app8_arg_address(call, "target", &start, start_expr, sizeof start_expr, error, error_cap))
 	{
 		return false;
@@ -1135,8 +1243,13 @@ static bool trap_add_watchpoint_locked(app8_state* a, const ui_agent_call* call,
 	}
 	else
 	{
-		const uint32_t last = (uint32_t)start + length - 1;
-		end = (uint16_t)(last < 0xFFFFu ? last : 0xFFFFu);
+		const uint32_t last = (uint32_t)start + (uint32_t)length - 1u;
+		if (last > 0xFFFFu)
+		{
+			(void)snprintf(error, error_cap, "The watchpoint runs past $FFFF: use a shorter length or an end address.");
+			return false;
+		}
+		end = (uint16_t)last;
 	}
 	*id = app8_add_watchpoint_locked(start, end, kind, has_match, match);
 	if (*id == 0)
@@ -1149,7 +1262,7 @@ static bool trap_add_watchpoint_locked(app8_state* a, const ui_agent_call* call,
 		app8_symbolic_wp* w = &a->wps[a->wp_count++];
 		memset(w, 0, sizeof *w);
 		w->id = *id;
-		w->length = has(call, "end") ? 0 : length;
+		w->length = has(call, "end") ? 0 : (uint32_t)length;
 		w->kind = kind;
 		w->has_match = has_match;
 		w->match = match;
@@ -1175,7 +1288,7 @@ static bool trap_action_locked(app8_state* a, const ui_agent_call* call, dd_stri
 	}
 	if (is(action, "remove"))
 	{
-		const double named = arg_number(call, "id", 0.0);
+		int64_t named = 0;
 		uint32_t which;
 		bool removed;
 		if (!has(call, "id"))
@@ -1183,13 +1296,11 @@ static bool trap_action_locked(app8_state* a, const ui_agent_call* call, dd_stri
 			(void)snprintf(error, error_cap, "action='remove' requires 'id'.");
 			return false;
 		}
-		/* The schema bounds an id only below, and one past 32 bits, cast, would name another trap. */
-		if (!(named <= (double)UINT32_MAX))
+		if (!app8_arg_int(call, "id", 1, UINT32_MAX, 1, &named, error, error_cap))
 		{
-			(void)snprintf(error, error_cap, "No breakpoint or watchpoint with id %.0f.", named);
 			return false;
 		}
-		which = (uint32_t)app8_whole(named, 0, UINT32_MAX);
+		which = (uint32_t)named;
 		removed = c64_machine_remove_breakpoint(a->machine, which);
 		removed = c64_machine_remove_watchpoint(a->machine, which) || removed;
 		forget_symbolic(a, which);
@@ -1224,6 +1335,11 @@ static bool trap_action_locked(app8_state* a, const ui_agent_call* call, dd_stri
 	}
 	if (is(action, "configure"))
 	{
+		int64_t trace_size = 256;
+		if (!app8_arg_int(call, "trace_size", 16, 16384, 256, &trace_size, error, error_cap))
+		{
+			return false;
+		}
 		if (has(call, "break_on_brk"))
 		{
 			c64_machine_set_break_on_brk(a->machine, ui_agent_arg_flag(call, cstr("break_on_brk"), false));
@@ -1236,7 +1352,7 @@ static bool trap_action_locked(app8_state* a, const ui_agent_call* call, dd_stri
 		{
 			const bool enabled = has(call, "trace_enabled") ? ui_agent_arg_flag(call, cstr("trace_enabled"), false)
 			                                                : c64_machine_trace_enabled(a->machine);
-			(void)c64_machine_set_trace_enabled(a->machine, enabled, (uint32_t)arg_number(call, "trace_size", 256.0));
+			(void)c64_machine_set_trace_enabled(a->machine, enabled, (uint32_t)trace_size);
 		}
 		(void)snprintf(note, note_cap, "Updated debug trap configuration.");
 		return true;
@@ -1503,7 +1619,11 @@ void app8_tool_snapshot(void* ctx, ui_agent_call* call)
 	txt_json_writer* j;
 	int32_t i;
 	(void)ctx;
-	copy_text(name, sizeof name, arg_text(call, "name", NULL));
+	if (!app8_copy_text(name, sizeof name, arg_text(call, "name", NULL), "name", error, sizeof error))
+	{
+		fail(r, error);
+		return;
+	}
 	summary[0] = 0;
 	if (!is(action, "list") && name[0] == 0)
 	{

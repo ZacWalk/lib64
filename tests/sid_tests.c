@@ -424,12 +424,65 @@ static void test_sid_header_versions(dd_test* t)
 	DD_EXPECT_OK(t, c64_read_sid_tune(dd_view_u8_make(image, sizeof image), &info));
 }
 
+/* A write's place in time is the cycle the instruction writes on: STA abs writes in its fourth cycle. */
+static void test_write_lands_on_its_cycle(dd_test* t)
+{
+	static const uint8_t program[] = {0x8D, 0x18, 0xD4}; /* STA $D418 */
+	c64_machine* m = c64_test_machine(t);
+	c64_machine_state* s;
+	int64_t before;
+	if (m == NULL)
+	{
+		return;
+	}
+	s = &m->st;
+	memcpy(s->RAM + 0x0200, program, sizeof program);
+	s->cpu.pc = 0x0200;
+	s->cpu.status = C64_FLAG_CONSTANT | C64_FLAG_INTERRUPT;
+	c64_machine_set_audio_enabled(m, true);
+	before = s->clock_ticks;
+	c64_machine_exec(m, 1);
+	(void)dd_test_expect(t,
+	                     s->sid.write_count == 1 && s->sid.write_queue[0].offset == 0x18 &&
+	                         s->sid.write_queue[0].cycle == before + 3,
+	                     "SID: a write is queued for the instruction's write cycle", __FILE__, __LINE__);
+	c64_test_free(t, m);
+}
+
+/* A write made while the sound is off takes effect at once, and no write queued before it can overtake it when the
+   sound comes back on. */
+static void test_queued_write_not_overtaking(dd_test* t)
+{
+	c64_machine* m = c64_test_machine(t);
+	c64_machine_state* s;
+	if (m == NULL)
+	{
+		return;
+	}
+	s = &m->st;
+	c64_machine_set_audio_enabled(m, true);
+	c64_state_sid_write(s, 0x18, 0x0F);
+	c64_machine_set_audio_enabled(m, false);
+	c64_state_sid_write(s, 0x18, 0x05);
+	c64_machine_set_audio_enabled(m, true);
+	(void)dd_test_expect(t, s->sid.write_count == 0 && s->sid.filter.vol == 0x05,
+	                     "SID: the later write, made with the sound off, is the one the chip keeps", __FILE__,
+	                     __LINE__);
+	c64_test_free(t, m);
+}
+
 static const dd_test_case cases[] = {
-	{"renders_audio", test_renders_audio},       {"audio_buffer_too_small", test_audio_buffer_too_small},
-	{"tune_playback", test_tune_playback},       {"player_front_end", test_player_front_end},
-	{"read_sid_tune", test_read_sid_tune},       {"header_versions", test_sid_header_versions},
-	{"monitor_hooks", test_monitor_hooks},       {"select_song_refused", test_select_song_refused},
+	{"renders_audio", test_renders_audio},
+	{"audio_buffer_too_small", test_audio_buffer_too_small},
+	{"tune_playback", test_tune_playback},
+	{"player_front_end", test_player_front_end},
+	{"read_sid_tune", test_read_sid_tune},
+	{"header_versions", test_sid_header_versions},
+	{"monitor_hooks", test_monitor_hooks},
+	{"select_song_refused", test_select_song_refused},
 	{"reset_stops_tune", test_reset_stops_tune},
+	{"write_lands_on_its_cycle", test_write_lands_on_its_cycle},
+	{"queued_write_not_overtaking", test_queued_write_not_overtaking},
 };
 
 const dd_test_suite c64_sid_suite = {"sid", cases, sizeof cases / sizeof cases[0]};

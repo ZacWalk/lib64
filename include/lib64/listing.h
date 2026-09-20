@@ -79,7 +79,7 @@ uint32_t c64_listing_height(const c64_listing* listing);
 /* Lists a disk's directory, a tape's, a cartridge as one row by its name, or a P00 or PRG as one program, told apart as
    c64_identify tells them, into pack, and the result to *out. scratch holds the call's drafts, and is restored before it
    returns. DD_UNSUPPORTED for a SID tune or anything c64_identify does not know, DD_TRUNCATED for nothing at all and for
-   a P00 or a tape cut short of its header, DD_NO_MEMORY when scratch refuses. A disk or tape whose directory holds
+   a P00, a cartridge or a tape cut short of its header, DD_NO_MEMORY when scratch refuses. A disk or tape whose directory holds
    nothing lists no rows. */
 dd_status c64_list_media(dd_view_u8 file, dd_arena* scratch, dd_pack* pack, const c64_listing** out);
 

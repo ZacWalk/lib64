@@ -573,9 +573,62 @@ static void test_file_limit(dd_test* t)
 	(void)sys_path_delete(at_limit, NULL);
 }
 
+static void test_joystick_holders(dd_test* t)
+{
+	uint8_t path[PATH_CAP];
+	static int16_t pcm[C64_SESSION_FRAME_SAMPLES];
+	const dd_slice_i16 out = {pcm, (size_t)C64_SESSION_FRAME_SAMPLES};
+	c64_host_keys keys;
+	c64_session* s = NULL;
+	c64_machine* m = NULL;
+	c64_config machine;
+	size_t samples = 0;
+	c64_session_config config = session_config(t, fixture_path(t, "example.prg", dd_slice_u8_make(path, sizeof path)));
+	memset(&keys, 0, sizeof keys);
+	memset(&machine, 0, sizeof machine);
+	machine.roms = c64_roms_builtin();
+	if (!DD_EXPECT_OK(t, c64_session_create(&config, t->alloc, &s)))
+	{
+		return;
+	}
+	if (!DD_EXPECT_OK(t, c64_machine_create(&machine, t->alloc, &m)))
+	{
+		c64_session_destroy(s, t->alloc);
+		return;
+	}
+	(void)dd_test_expect(t, c64_session_boot(s, m) == DD_OK, "the program boots", __FILE__, __LINE__);
+
+	/* UP is pressed and seen; then DOWN is pressed, and UP let go before the next frame. UP was tapped and taken already,
+	   so it must not show in that frame: only DOWN, which is the line pressed since. */
+	(void)c64_host_keys_press(&keys, s, (uint16_t)PF_KEY_UP, false);
+	(void)c64_session_frame(s, m, out, false, &samples);
+	(void)dd_test_expect(t, c64_machine_joystick(m, 2) == C64_JOYSTICK_UP, "a joystick key holds its line", __FILE__,
+	                     __LINE__);
+	(void)c64_host_keys_press(&keys, s, (uint16_t)PF_KEY_DOWN, false);
+	c64_host_keys_release(&keys, s, (uint16_t)PF_KEY_UP);
+	(void)c64_session_frame(s, m, out, false, &samples);
+	(void)dd_test_expect(t, c64_machine_joystick(m, 2) == C64_JOYSTICK_DOWN,
+	                     "a line let go before a frame shows in no later frame, and DOWN is held", __FILE__, __LINE__);
+
+	/* Releasing DOWN leaves LEFT, which another key holds. */
+	(void)c64_host_keys_press(&keys, s, (uint16_t)PF_KEY_LEFT, false);
+	c64_host_keys_release(&keys, s, (uint16_t)PF_KEY_DOWN);
+	(void)c64_session_frame(s, m, out, false, &samples);
+	(void)dd_test_expect(t, c64_machine_joystick(m, 2) == C64_JOYSTICK_LEFT,
+	                     "letting go of one key keeps the lines of the others", __FILE__, __LINE__);
+
+	c64_host_keys_release_all(&keys, s);
+	(void)c64_session_frame(s, m, out, false, &samples);
+	(void)dd_test_expect(t, c64_machine_joystick(m, 2) == 0, "losing the keyboard releases the port", __FILE__,
+	                     __LINE__);
+	c64_machine_destroy(m, t->alloc);
+	c64_session_destroy(s, t->alloc);
+}
+
 static const dd_test_case host_cases[] = {
-	{"session_thread", test_session_thread}, {"host_threads", test_host_threads}, {"session_block", test_session_block},
-	{"host_keys", test_host_keys},           {"file_limit", test_file_limit},
+	{"session_thread", test_session_thread}, {"host_threads", test_host_threads},
+	{"session_block", test_session_block},   {"host_keys", test_host_keys},
+	{"file_limit", test_file_limit},         {"joystick_holders", test_joystick_holders},
 };
 
 const dd_test_suite c64_host_suite = {"host", host_cases, sizeof host_cases / sizeof host_cases[0]};

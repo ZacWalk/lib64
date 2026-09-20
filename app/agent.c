@@ -475,9 +475,9 @@ void app8_json_where(txt_json_writer* j, uint16_t address, bool with_text)
 
 static bool address_of_number(double value, uint16_t* out, char* expr, size_t expr_cap, char* error, size_t error_cap)
 {
-	if (!(value >= 0.0 && value <= 65535.0))
+	if (!(value >= 0.0 && value <= 65535.0 && (double)(uint16_t)value == value))
 	{
-		(void)snprintf(error, error_cap, "Address out of range ($0000-$FFFF).");
+		(void)snprintf(error, error_cap, "Address must be a whole number from $0000 to $FFFF.");
 		return false;
 	}
 	*out = (uint16_t)value;
@@ -536,6 +536,86 @@ int64_t app8_whole(double value, int64_t lo, int64_t hi)
 	return value >= (double)hi ? hi : (int64_t)value;
 }
 
+/* A double that is a whole number from lo to hi, into out; false, with why in error, when it is not. The range is checked
+   before the conversion, so no value is converted that does not fit. */
+static bool whole_in(double value, int64_t lo, int64_t hi, const char* what, int64_t* out, char* error,
+                     size_t error_cap)
+{
+	if (!(value >= (double)lo && value <= (double)hi && (double)(int64_t)value == value))
+	{
+		(void)snprintf(error, error_cap, "%s must be a whole number from %" PRId64 " to %" PRId64 ".", what, lo, hi);
+		return false;
+	}
+	*out = (int64_t)value;
+	return true;
+}
+
+bool app8_node_int(const txt_json* doc, txt_json_node node, int64_t lo, int64_t hi, const char* what, int64_t* out,
+                   char* error, size_t error_cap)
+{
+	if (node == TXT_JSON_NONE || txt_json_kind_of(doc, node) != TXT_JSON_NUMBER)
+	{
+		(void)snprintf(error, error_cap, "%s must be a whole number from %" PRId64 " to %" PRId64 ".", what, lo, hi);
+		return false;
+	}
+	return whole_in(txt_json_get_double(doc, node), lo, hi, what, out, error, error_cap);
+}
+
+bool app8_node_byte(const txt_json* doc, txt_json_node node, const char* what, uint8_t* out, char* error,
+                    size_t error_cap)
+{
+	int64_t value = 0;
+	if (!app8_node_int(doc, node, 0, 255, what, &value, error, error_cap))
+	{
+		return false;
+	}
+	*out = (uint8_t)value;
+	return true;
+}
+
+bool app8_arg_int(const ui_agent_call* call, const char* name, int64_t lo, int64_t hi, int64_t fallback, int64_t* out,
+                  char* error, size_t error_cap)
+{
+	const dd_string key = cstr(name);
+	double value = 0.0;
+	if (!ui_agent_arg_has(call, key))
+	{
+		*out = fallback;
+		return true;
+	}
+	if (!ui_agent_arg_number(call, key, &value))
+	{
+		(void)snprintf(error, error_cap, "%s must be a whole number from %" PRId64 " to %" PRId64 ".", name, lo, hi);
+		return false;
+	}
+	return whole_in(value, lo, hi, name, out, error, error_cap);
+}
+
+bool app8_check_limit(size_t count, size_t limit, const char* what, char* error, size_t error_cap)
+{
+	if (count <= limit)
+	{
+		return true;
+	}
+	(void)snprintf(error, error_cap, "%s: at most %zu are allowed, and %zu were given.", what, limit, count);
+	return false;
+}
+
+bool app8_copy_text(char* to, size_t cap, dd_string from, const char* what, char* error, size_t error_cap)
+{
+	if (from.len >= cap)
+	{
+		(void)snprintf(error, error_cap, "%s is too long: at most %zu characters.", what, cap - 1);
+		return false;
+	}
+	if (from.len != 0)
+	{
+		memcpy(to, from.p, from.len);
+	}
+	to[from.len] = 0;
+	return true;
+}
+
 const txt_json* app8_arg_tree(const ui_agent_call* call, const char* name)
 {
 	app8_state* a = app8();
@@ -549,6 +629,25 @@ const txt_json* app8_arg_tree(const ui_agent_call* call, const char* name)
 		return NULL;
 	}
 	return doc;
+}
+
+bool app8_arg_array(const ui_agent_call* call, const char* name, const txt_json** doc, char* error, size_t error_cap)
+{
+	const txt_json* tree;
+	*doc = NULL;
+	if (!ui_agent_arg_has(call, cstr(name)))
+	{
+		return true;
+	}
+	tree = app8_arg_tree(call, name);
+	if (tree == NULL || txt_json_kind_of(tree, txt_json_root(tree)) != TXT_JSON_ARRAY)
+	{
+		app8_tree_free(tree);
+		(void)snprintf(error, error_cap, "%s must be a JSON array.", name);
+		return false;
+	}
+	*doc = tree;
+	return true;
 }
 
 void app8_tree_free(const txt_json* doc)

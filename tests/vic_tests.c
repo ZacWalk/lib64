@@ -811,6 +811,28 @@ static void test_raster_read_in_last_cycle(dd_test* t)
 	c64_test_free(t, m);
 }
 
+/* LDA abs,X that crosses a page reads in its fifth cycle, one after LDA abs. */
+static void test_raster_read_after_page_cross(dd_test* t)
+{
+	static const uint8_t program[] = {0xBD, 0xF2, 0xD0, 0x85, 0x02, 0x4C, 0x05, 0x02}; /* LDA $D0F2,X: STA $02 */
+	c64_machine* m = c64_test_machine(t);
+	c64_machine_state* s;
+	if (m == NULL)
+	{
+		return;
+	}
+	s = &m->st;
+	memcpy(s->RAM + 0x0200, program, sizeof program);
+	s->cpu.pc = 0x0200;
+	s->cpu.x = 0x20; /* $D112, a mirror of $D012 */
+	s->vic.raster_line = 100;
+	s->vic.line_cycle = 59;
+	c64_machine_exec(m, 10);
+	(void)dd_test_expect(t, s->RAM[0x02] == 101, "VIC: an indexed read that crosses a page reads a cycle later",
+	                     __FILE__, __LINE__);
+	c64_test_free(t, m);
+}
+
 /* The background changes as each frame begins, and the first run stops partway down a frame, as a host's boot leaves
    it. Runs of C64_PAL_CYCLES_PER_FRAME would stop there each frame, and later, the frame before showing below;
    c64_machine_exec_frame runs to raster line 0. */
@@ -936,6 +958,7 @@ static const dd_test_case cases[] = {
 	{"write_lands_mid_line", test_write_lands_mid_line},
 	{"raster_compare_written_on_its_line", test_raster_compare_written_on_its_line},
 	{"raster_read_in_last_cycle", test_raster_read_in_last_cycle},
+	{"raster_read_after_page_cross", test_raster_read_after_page_cross},
 	{"exec_frame_is_one_picture", test_exec_frame_is_one_picture},
 	{"sprite_pointer_cycles", test_sprite_pointer_cycles},
 };

@@ -341,6 +341,23 @@ static void test_without_profiler(dd_test* t)
 	c64_test_free(t, m);
 }
 
+/* A run of no cycles runs nothing, whether or not the debugger is watching. */
+static void test_exec_nothing_under_debugger(dd_test* t)
+{
+	c64_machine* m = c64_test_machine(t);
+	int64_t before;
+	if (m == NULL)
+	{
+		return;
+	}
+	DD_EXPECT_OK(t, c64_machine_set_trace_enabled(m, true, 64));
+	before = m->st.clock_ticks;
+	c64_machine_exec(m, 0);
+	(void)dd_test_expect(t, m->st.clock_ticks == before && c64_machine_trace_count(m) == 0,
+	                     "debug: exec of no cycles with the trace on runs nothing", __FILE__, __LINE__);
+	c64_test_free(t, m);
+}
+
 static const dd_test_case cases[] = {
 	{"opcode_lengths_match_cpu", test_opcode_lengths_match_cpu},
 	{"disassembles_every_mode", test_disassembles_every_mode},
@@ -348,6 +365,7 @@ static const dd_test_case cases[] = {
 	{"debugger", test_debugger},
 	{"tables_and_lists", test_tables_and_lists},
 	{"without_profiler", test_without_profiler},
+	{"exec_nothing_under_debugger", test_exec_nothing_under_debugger},
 };
 
 const dd_test_suite c64_debug_suite = {"debug", cases, sizeof cases / sizeof cases[0]};

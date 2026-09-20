@@ -305,6 +305,94 @@ def main():
                       st_play.get("debug_mode") == "play" and st_play.get("debug_panel") is False,
                       "View modes switch cleanly between Advanced, Simple and Play")
 
+                # 15. Hardening: a batch with a bad byte writes none of it, a refused step keeps the pause state it had,
+                # limits refuse rather than cut, and a joystick hold lets go of its own lines only.
+                base = session.call("c64_debug", {"address": 0x0400, "length": 2}, check=True)["structuredContent"]
+                torn = session.call("c64_memory", {"writes": [{"target": 0x0400, "bytes": [0x11]},
+                                                             {"target": 0x0401, "bytes": [300]}]})
+                after_torn = session.call("c64_debug", {"address": 0x0400, "length": 2},
+                                          check=True)["structuredContent"]
+                check(torn.get("isError") is True and after_torn["memory"]["hex"] == base["memory"]["hex"],
+                      "c64_memory refuses a batch with a bad byte and writes none of its bytes")
+                for bad_write in ({"target": 0xFFFF, "bytes": [1, 2]}, {"target": 1024.5, "bytes": [1]},
+                                  {"target": 0x0400, "bytes": [1.5]}, {"target": 0x0400, "bytes": [-1]},
+                                  {"target": 0x0400, "bytes": []}):
+                    refused = session.call("c64_memory", {"writes": [bad_write]})
+                    check(refused.get("isError") is True, f"c64_memory refuses the write {bad_write}")
+                failed_diff = session.call("c64_memory", {
+                    "writes": [{"target": 0x0400, "bytes": [0x33]}],
+                    "diff_action": "diff", "diff_name": "not-there",
+                })
+                after_failed_diff = session.call("c64_debug", {"address": 0x0400, "length": 2},
+                                                 check=True)["structuredContent"]
+                check(failed_diff.get("isError") is True and
+                      after_failed_diff["memory"]["hex"] == base["memory"]["hex"],
+                      "c64_memory refuses a missing diff snapshot before its writes")
+                written = session.call("c64_memory", {"writes": [{"target": 0x0400, "bytes": [0x11, 0x22]}]},
+                                       check=True)["structuredContent"]
+                now = session.call("c64_debug", {"address": 0x0400, "length": 2}, check=True)["structuredContent"]
+                check(written.get("bytes_written") == 2 and now["memory"]["hex"].startswith("11 22"),
+                      "c64_memory writes a valid batch in full")
+
+                paused_before = session.call("status", check=True)["structuredContent"].get("paused")
+                refused_step = session.call("c64_step", {"mode": "raster"})
+                paused_after = session.call("status", check=True)["structuredContent"].get("paused")
+                check(refused_step.get("isError") is True and paused_after == paused_before,
+                      "a c64_step refused for want of an argument keeps the pause state it had")
+
+                too_many_probes = session.call("c64_run_script", {"frames": 1, "probes": [0x0400] * 65})
+                too_many_inputs = session.call("c64_run_script", {
+                    "frames": 1, "inputs": [{"frame": 0, "port": 2, "directions": []}] * 1025})
+                check(too_many_probes.get("isError") is True and too_many_inputs.get("isError") is True,
+                      "c64_run_script refuses more probes or inputs than it keeps, rather than cutting the list")
+                bad_direction = session.call("c64_joystick", {"port": 2, "directions": ["jump"], "hold_s": 0})
+                bad_port = session.call("c64_joystick", {"port": 3, "directions": ["up"], "hold_s": 0})
+                check(bad_direction.get("isError") is True and bad_port.get("isError") is True,
+                      "c64_joystick refuses an unknown direction and a port that is not 1 or 2")
+                bad_address = session.call("c64_debug", {"address": 70000})
+                wrapping_peek = session.call("c64_debug", {"address": 0xFFF0, "length": 64})
+                check(bad_address.get("isError") is True and wrapping_peek.get("isError") is True,
+                      "c64_debug refuses an address past $FFFF and a peek that would wrap past it")
+                end_peek = session.call("c64_debug", {"address": 0xFFF0}, check=True)["structuredContent"]
+                end_snap = session.call("c64_memory", {"diff_action": "snapshot", "diff_name": "end",
+                                                       "diff_target": 0xFFF0})
+                over_snap = session.call("c64_memory", {"diff_action": "snapshot", "diff_name": "over",
+                                                        "diff_target": 0xFFF0, "diff_length": 17})
+                check(end_peek["memory"]["length"] == 16 and not end_snap.get("isError") and
+                      over_snap.get("isError") is True,
+                      "a default length stops at $FFFF, and a given one that passes it is refused")
+                long_name = session.call("c64_snapshot", {"action": "save", "name": "n" * 70})
+                check(long_name.get("isError") is True, "c64_snapshot refuses a name too long for its slot")
+
+                # A program that polls port 2 into $0300 with DDRA clear, so $DC00 reads the joystick lines alone.
+                holder = os.path.join(root, "holder.asm")
+                with open(holder, "w", encoding="utf-8") as f:
+                    f.write("  ORG $0810\n  SEI\n  LDA #$00\n  STA $DC02\nloop:\n  LDA $DC00\n  STA $0300\n"
+                            "  JMP loop\n")
+                session.call("c64_joystick", {"port": 2, "directions": [], "hold_s": 0}, check=True)
+                session.call("c64_open", {"path": holder}, check=True)
+                session.call("c64_wait", {"frames": 3, "timeout_s": 10}, check=True)
+                session.call("c64_joystick", {"port": 2, "directions": ["up"], "hold_s": 0}, check=True)
+                session.call("c64_joystick", {"port": 2, "directions": ["fire"], "hold_s": 0.5}, check=True)
+                session.call("c64_wait", {"frames": 3, "timeout_s": 10}, check=True)
+                fire_gone = session.call("c64_debug", {"address": 0x0300, "length": 1},
+                                         check=True)["structuredContent"]
+                check(fire_gone["memory"]["hex"] == "FE",
+                      f"a timed fire hold lets go of fire and keeps the continuous up ({fire_gone['memory']['hex']})")
+                session.call("c64_joystick", {"port": 2, "directions": [], "hold_s": 0}, check=True)
+                session.call("c64_wait", {"frames": 3, "timeout_s": 10}, check=True)
+                released = session.call("c64_debug", {"address": 0x0300, "length": 1},
+                                        check=True)["structuredContent"]
+                check(released["memory"]["hex"] == "FF", f"an empty direction list releases the port ({released['memory']['hex']})")
+                session.call("c64_run_script", {"frames": 2, "pause_after": False, "inputs": [
+                    {"frame": 0, "port": 2, "directions": ["up"]}]}, check=True)
+                session.call("c64_joystick", {"port": 2, "directions": [], "hold_s": 0}, check=True)
+                session.call("c64_wait", {"frames": 3, "timeout_s": 10}, check=True)
+                script_gone = session.call("c64_debug", {"address": 0x0300, "length": 1},
+                                           check=True)["structuredContent"]
+                check(script_gone["memory"]["hex"] == "FF",
+                      f"an empty direction list releases what a script left pressed ({script_gone['memory']['hex']})")
+
                 code = session.close()
                 check(code == 0, f"session closes cleanly (exit code {code})")
         except (McpError, ToolError, ValueError, OSError) as e:

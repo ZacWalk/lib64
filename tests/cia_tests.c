@@ -174,6 +174,63 @@ static void test_timer_b_cascade(dd_test* t)
 	c64_test_free(t, m);
 }
 
+static void test_timer_b_cascade_period(dd_test* t)
+{
+	c64_machine* m = c64_test_machine(t);
+	c64_machine_state* s;
+	bool early;
+	if (m == NULL)
+	{
+		return;
+	}
+	s = &m->st;
+	s->cia1 = c64_cia_initial();
+	s->irq_pending = false;
+	c64_state_write_cia1(s, 0xDC06, 2);
+	c64_state_write_cia1(s, 0xDC07, 0); /* timer B's latch 2 */
+	c64_state_write_cia1(s, 0xDC04, 4);
+	c64_state_write_cia1(s, 0xDC05, 0); /* timer A's latch 4 */
+	c64_state_write_cia1(s, 0xDC0D, 0x82);
+	c64_state_write_cia1(s, 0xDC0F, 0x41);
+	c64_state_write_cia1(s, 0xDC0E, 0x01);
+	tick(m, 4); /* one underflow of timer A */
+	early = (s->cia1.icr_data & 0x02) != 0;
+	tick(m, 4); /* the second: timer B reaches zero */
+	(void)dd_test_expect(t, !early && (s->cia1.icr_data & 0x82) == 0x82 && s->irq_pending,
+	                     "CIA: a cascaded Timer B underflows on the Timer A underflow that brings it to zero", __FILE__,
+	                     __LINE__);
+	(void)dd_test_expect(t, c64_state_read_cia1(s, 0xDC06) == 2, "CIA: a cascaded Timer B reloads its latch", __FILE__,
+	                     __LINE__);
+	c64_test_free(t, m);
+}
+
+static void test_cia2_mask_after_flag(dd_test* t)
+{
+	c64_machine* m = c64_test_machine(t);
+	c64_machine_state* s;
+	uint8_t icr;
+	if (m == NULL)
+	{
+		return;
+	}
+	s = &m->st;
+	s->cia2 = c64_cia_initial();
+	s->nmi_pending = false;
+	c64_state_write_cia2(s, 0xDD04, 5);
+	c64_state_write_cia2(s, 0xDD05, 0);
+	c64_state_write_cia2(s, 0xDD0E, 0x01);
+	c64_state_tick_cia(s, &s->cia2, 6, true); /* the flag latches, its source masked */
+	c64_state_write_cia2(s, 0xDD0D, 0x81);    /* and now enabled */
+	icr = c64_state_read_cia2(s, 0xDD0D);
+	(void)dd_test_expect(t, s->nmi_pending && (icr & 0x81) == 0x81,
+	                     "CIA: enabling a latched CIA2 source raises NMI and sets $DD0D bit 7", __FILE__, __LINE__);
+	c64_state_tick_cia(s, &s->cia2, 5, true);
+	c64_state_write_cia2(s, 0xDD0D, 0x01); /* masked again before $DD0D is read */
+	(void)dd_test_expect(t, (c64_state_read_cia2(s, 0xDD0D) & 0x81) == 0x01,
+	                     "CIA: masking a latched CIA2 source clears $DD0D bit 7", __FILE__, __LINE__);
+	c64_test_free(t, m);
+}
+
 static void test_cnt_stands_still(dd_test* t)
 {
 	c64_machine* m = c64_test_machine(t);
@@ -263,6 +320,8 @@ static const dd_test_case cases[] = {
 	{"enabled_interrupt", test_enabled_interrupt},
 	{"disabled_interrupt", test_disabled_interrupt},
 	{"timer_b_cascade", test_timer_b_cascade},
+	{"timer_b_cascade_period", test_timer_b_cascade_period},
+	{"cia2_mask_after_flag", test_cia2_mask_after_flag},
 	{"cnt_stands_still", test_cnt_stands_still},
 	{"tod_latch", test_tod_latch},
 	{"tod_alarm", test_tod_alarm},

@@ -321,7 +321,9 @@ c64_media_kind c64_identify(dd_view_u8 file)
 	{
 		return C64_MEDIA_TAPE;
 	}
-	if (file.len >= 64 && has_prefix(file, dd_string_cstr("C64 CARTRIDGE   ")))
+	/* The signature alone names a cartridge: a short one is a truncated cartridge for c64_cart_load to refuse, not a
+	   PRG. */
+	if (has_prefix(file, dd_string_cstr("C64 CARTRIDGE   ")))
 	{
 		return C64_MEDIA_CARTRIDGE;
 	}

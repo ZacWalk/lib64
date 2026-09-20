@@ -360,12 +360,68 @@ static void test_undocumented(dd_test* t)
 	                                         sizeof undocumented_cycles / sizeof undocumented_cycles[0]});
 }
 
+/* A jammed 6510 answers neither IRQ nor NMI: it stays on the JAM until a reset. */
+static void test_jam_ignores_interrupts(dd_test* t)
+{
+	c64_machine* m = c64_test_cpu_machine(t);
+	c64_machine_state* s;
+	if (m == NULL)
+	{
+		return;
+	}
+	s = &m->st;
+	s->RAM[0x0200] = 0x02; /* JAM */
+	s->RAM[0xFFFA] = 0x00; /* both vectors at $0300 */
+	s->RAM[0xFFFB] = 0x03;
+	s->RAM[0xFFFE] = 0x00;
+	s->RAM[0xFFFF] = 0x03;
+	s->cpu.pc = 0x0200;
+	s->cpu.sp = 0xFD;
+	s->cpu.status = C64_FLAG_CONSTANT;
+	c64_machine_exec(m, 10);
+	s->ext_irq = true;
+	s->irq_pending = true;
+	s->nmi_pending = true;
+	c64_machine_exec(m, 100);
+	(void)dd_test_expect(t, s->cpu_halted && s->cpu.pc == 0x0200 && s->cpu.sp == 0xFD,
+	                     "a jammed CPU takes neither IRQ nor NMI", __FILE__, __LINE__);
+	c64_test_free(t, m);
+}
+
+/* An undocumented NOP #imm reads its operand, as the NMOS part does: one at $DC0C reads $DC0D and so clears the CIA's
+   latched interrupts. */
+static void test_nop_immediate_reads_operand(dd_test* t)
+{
+	c64_machine* m = c64_test_machine(t);
+	c64_machine_state* s;
+	if (m == NULL)
+	{
+		return;
+	}
+	s = &m->st;
+	s->cia1.regs[0x0C] = 0x80; /* the serial data register holds the opcode, NOP #imm */
+	s->cia1.icr_data = 0x01;
+	s->cpu.status = C64_FLAG_CONSTANT | C64_FLAG_INTERRUPT;
+	s->cpu.pc = 0xDC0C;
+	c64_machine_exec(m, 1);
+	(void)dd_test_expect(t, s->cpu.pc == 0xDC0E && (s->cia1.icr_data & 0x01) == 0,
+	                     "NOP #imm reads its operand, with the read's side effects", __FILE__, __LINE__);
+	c64_test_free(t, m);
+}
+
 static const dd_test_case cases[] = {
-	{"loads_and_transfers", test_loads}, {"adc_sbc", test_arithmetic},
-	{"decimal_mode", test_decimal},      {"logic_shifts_rotates", test_logic},
-	{"inc_dec", test_inc_dec},           {"addressing_modes", test_addressing},
-	{"compares_and_bit", test_compares}, {"stack_subroutines_branches", test_flow},
-	{"cycle_counts", test_cycles},       {"undocumented_opcodes", test_undocumented},
+	{"loads_and_transfers", test_loads},
+	{"adc_sbc", test_arithmetic},
+	{"decimal_mode", test_decimal},
+	{"logic_shifts_rotates", test_logic},
+	{"inc_dec", test_inc_dec},
+	{"addressing_modes", test_addressing},
+	{"compares_and_bit", test_compares},
+	{"stack_subroutines_branches", test_flow},
+	{"cycle_counts", test_cycles},
+	{"undocumented_opcodes", test_undocumented},
+	{"jam_ignores_interrupts", test_jam_ignores_interrupts},
+	{"nop_immediate_reads_operand", test_nop_immediate_reads_operand},
 };
 
 const dd_test_suite c64_cpu_suite = {"cpu", cases, sizeof cases / sizeof cases[0]};

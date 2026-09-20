@@ -702,12 +702,14 @@ bool app8_key(uint16_t key, uint16_t mods, bool down)
 			return true;
 		}
 	}
-	if (app.held_count < (uint32_t)(sizeof app.held_keys / sizeof app.held_keys[0]))
+	/* A key that cannot be tracked is not pressed, since its release could not be sent. */
+	if (app.held_count >= (uint32_t)(sizeof app.held_keys / sizeof app.held_keys[0]))
 	{
-		app.held_keys[app.held_count].key = key;
-		app.held_keys[app.held_count].c64 = (uint32_t)c64;
-		app.held_count += 1;
+		return true;
 	}
+	app.held_keys[app.held_count].key = key;
+	app.held_keys[app.held_count].c64 = (uint32_t)c64;
+	app.held_count += 1;
 	app8_send_key(c64, true);
 	return true;
 }
@@ -718,8 +720,6 @@ void app8_release_all_keys(void)
 	app.restore_sent = false;
 	sys_atomic_store_u32(&app.joystick, 0);
 	sys_atomic_store_u32(&app.taps, 0);
-	sys_atomic_store_u32(&app.agent_joy1, 0);
-	sys_atomic_store_u32(&app.agent_joy2, 0);
 	if (app.machine != NULL)
 	{
 		sys_mutex_lock_exclusive(&app.machine_lock);

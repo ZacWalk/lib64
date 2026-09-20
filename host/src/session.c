@@ -300,10 +300,13 @@ void c64_session_destroy(c64_session* session, const dd_allocator* alloc)
 
 void c64_session_joystick(c64_session* session, uint8_t lines)
 {
+	/* A tap is a line pressed now, not one held already: a held line taps again only if it was let go and pressed again.
+	   Gathering every held line would re-tap a line released before the thread took the taps, which would show it pressed
+	   for a frame after its release. */
+	const uint32_t before = sys_atomic_exchange_u32(&session->joystick, lines);
+	const uint32_t pressed = (uint32_t)lines & ~before;
 	uint32_t seen = sys_atomic_load_u32(&session->taps);
-	sys_atomic_store_u32(&session->joystick, lines);
-	/* The taps gather every line pressed until the thread takes them. */
-	while (!sys_atomic_compare_exchange_u32(&session->taps, &seen, seen | lines))
+	while (!sys_atomic_compare_exchange_u32(&session->taps, &seen, seen | pressed))
 	{
 	}
 }
@@ -902,6 +905,18 @@ static void hold_c64_key(c64_session* s, const c64_host_key* held, bool pressed)
 	}
 }
 
+/* The joystick lines the held keys press together: each key's own, so releasing one leaves the others' lines held. */
+static uint8_t held_joystick(const c64_host_keys* keys)
+{
+	uint8_t lines = 0;
+	uint32_t i;
+	for (i = 0; i < keys->count; ++i)
+	{
+		lines = (uint8_t)(lines | keys->held[i].joystick);
+	}
+	return lines;
+}
+
 bool c64_host_keys_press(c64_host_keys* keys, c64_session* session, uint16_t key, bool repeat)
 {
 	c64_host_key held;
@@ -941,14 +956,14 @@ bool c64_host_keys_press(c64_host_keys* keys, c64_session* session, uint16_t key
 	{
 		return true;
 	}
-	if (held.joystick != 0)
-	{
-		keys->joystick = (uint8_t)(keys->joystick | held.joystick);
-		c64_session_joystick(session, keys->joystick);
-	}
 	hold_c64_key(session, &held, true);
 	keys->held[keys->count] = held;
 	keys->count += 1;
+	if (held.joystick != 0)
+	{
+		keys->joystick = held_joystick(keys);
+		c64_session_joystick(session, keys->joystick);
+	}
 	return true;
 }
 
@@ -961,7 +976,7 @@ static void release_at(c64_host_keys* keys, c64_session* session, uint32_t i)
 	hold_c64_key(session, &held, false);
 	if (held.joystick != 0)
 	{
-		keys->joystick = (uint8_t)(keys->joystick & (uint8_t)~held.joystick);
+		keys->joystick = held_joystick(keys);
 		c64_session_joystick(session, keys->joystick);
 	}
 }

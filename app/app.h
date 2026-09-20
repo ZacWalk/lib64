@@ -553,6 +553,7 @@ typedef struct app8_wait
 {
 	uint32_t kind; /* app8_wait_kind */
 	uint32_t port;
+	uint32_t bits; /* the joystick lines a joystick wait holds */
 	uint64_t target_frame;
 	double deadline;
 	bool has_frames;
@@ -611,7 +612,8 @@ typedef struct app8_state
 	uint32_t audio_ok;
 	uint32_t joystick;
 	uint32_t taps;
-	uint32_t agent_joy1;
+	uint32_t
+		agent_joy1; /* the lines the agent's holds and scripts press on each port: app8_publish_agent_joy's union */
 	uint32_t agent_joy2;
 	uint32_t resume_skip_bp;
 	uint32_t trap_paused;
@@ -669,8 +671,10 @@ typedef struct app8_state
 		uint16_t reserved;
 	} memory_snapshots[APP8_SNAPSHOTS];
 	app8_wait waits[APP8_WAITS];
-
-	/* Settings. */
+	/* The agent's joystick lines by holder, on the window's thread: what each port is held at continuously, and what a
+	   script's inputs press on it. Timed holds are in waits; app8_publish_agent_joy presents the union of all three. */
+	uint32_t joy_continuous[2];
+	uint32_t joy_script[2];
 	uint32_t simple_width; /* in dips, as saved */
 	uint32_t advanced_width;
 	uint32_t settings_mode; /* app8_mode */
@@ -774,7 +778,8 @@ void app8_toggle_pause(void);
 void app8_save_settings(void);
 /* The host key the canvas heard, pressed or let go: whether it was the C64's. */
 bool app8_key(uint16_t key, uint16_t mods, bool down);
-/* Lets go of every key and joystick line, as losing the keyboard should. */
+/* Lets go of every key and keyboard joystick line, as losing the keyboard should. The agent's joystick holds are its own, and
+   stay. */
 void app8_release_all_keys(void);
 /* Writes a line to standard output, for -test. */
 void app8_print(dd_string line);
@@ -933,11 +938,29 @@ bool app8_arg_address(const ui_agent_call* call, const char* name, uint16_t* out
                       char* error, size_t error_cap);
 bool app8_node_address(const txt_json* doc, txt_json_node node, uint16_t* out, char* expr, size_t expr_cap, char* error,
                        size_t error_cap);
+/* The numbers and texts the tools take, checked: each refuses what it cannot take, in error, rather than converting or cutting
+   it to fit. */
+bool app8_node_int(const txt_json* doc, txt_json_node node, int64_t lo, int64_t hi, const char* what, int64_t* out,
+                   char* error, size_t error_cap);
+bool app8_node_byte(const txt_json* doc, txt_json_node node, const char* what, uint8_t* out, char* error,
+                    size_t error_cap);
+bool app8_arg_int(const ui_agent_call* call, const char* name, int64_t lo, int64_t hi, int64_t fallback, int64_t* out,
+                  char* error, size_t error_cap);
+/* Whether a list of count items fits its capacity, with a message saying so when it does not. */
+bool app8_check_limit(size_t count, size_t limit, const char* what, char* error, size_t error_cap);
+/* A name or path copied into a buffer of cap bytes: false, with why in error, when it does not fit. */
+bool app8_copy_text(char* to, size_t cap, dd_string from, const char* what, char* error, size_t error_cap);
 int64_t app8_whole(double value, int64_t lo, int64_t hi);
 const txt_json* app8_arg_tree(const ui_agent_call* call, const char* name);
+/* The JSON array an argument names, into *doc: null when it is not given. False, with why in error, when it is given but is
+   not an array. */
+bool app8_arg_array(const ui_agent_call* call, const char* name, const txt_json** doc, char* error, size_t error_cap);
 void app8_tree_free(const txt_json* doc);
 void app8_write_stop(txt_json_writer* j, const c64_debug_event* ev, char* summary, size_t cap);
 void app8_answer_view(ui_agent_result* r, int32_t matched);
+/* The agent's joystick lines presented to the emulator: each port's, the union of what is held continuously, what a script
+   presses and each timed hold. The window's thread alone. */
+void app8_publish_agent_joy(void);
 
 /* ---- tools.c and tools_debug.c: the tools, as agent.c's table names them ----------------------------------------- */
 

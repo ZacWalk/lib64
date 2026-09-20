@@ -22,6 +22,12 @@ enum
 	ASM_MAX_OUTPUT = 0x10000,
 	ASM_MAX_ERRORS = 64,
 	ASM_MAX_INCLUDE_DEPTH = 16,
+	/* Budgets for hostile input: the parentheses and unary operators one expression nests, the INCLUDE statements
+	   expanded and the bytes they read, and the source lines the expansion makes. Each is far past any real source. */
+	ASM_MAX_EXPR_DEPTH = 64,
+	ASM_MAX_INCLUDES = 16384,
+	ASM_MAX_INCLUDE_BYTES = 4 * 1024 * 1024,
+	ASM_MAX_SOURCE_LINES = 65536,
 	ASM_NAME_STACK = 128
 };
 
@@ -912,9 +918,14 @@ typedef struct asm_ctx
 	size_t binary_count;
 	size_t binary_cap;
 
+	/* The lines the expansion made, and what it has spent of its budgets: once one runs out, expansion_stopped unwinds
+	   the expansion at once. */
 	asm_source_line* lines;
 	size_t line_count;
 	size_t line_cap;
+	size_t includes;
+	size_t include_bytes;
+	bool expansion_stopped;
 
 	asm_buf bytes;
 	asm_segment* segments;
@@ -948,6 +959,18 @@ static uint32_t asm_hash(dd_string s)
 	return h;
 }
 
+/* asm_hash of s taken upper case, so a name is found without a copy of it. */
+static uint32_t asm_hash_ci(dd_string s)
+{
+	uint32_t h = 2166136261u;
+	for (size_t i = 0; i < s.len; ++i)
+	{
+		h ^= asm_upper(s.p[i]);
+		h *= 16777619u;
+	}
+	return h;
+}
+
 static const asm_symbol* asm_find_symbol(const asm_ctx* ctx, dd_string name)
 {
 	size_t i;
@@ -960,6 +983,27 @@ static const asm_symbol* asm_find_symbol(const asm_ctx* ctx, dd_string name)
 	{
 		const asm_symbol* s = &ctx->symbols[ctx->slots[i] - 1];
 		if (dd_string_eq(s->name, name))
+		{
+			return s;
+		}
+		i = (i + 1) & (ctx->slot_count - 1);
+	}
+	return NULL;
+}
+
+/* The symbol whose name is text, without regard to case. */
+static const asm_symbol* asm_find_symbol_ci(const asm_ctx* ctx, dd_string text)
+{
+	size_t i;
+	if (ctx->slot_count == 0)
+	{
+		return NULL;
+	}
+	i = asm_hash_ci(text) & (ctx->slot_count - 1);
+	while (ctx->slots[i] != 0)
+	{
+		const asm_symbol* s = &ctx->symbols[ctx->slots[i] - 1];
+		if (asm_eq_ci(s->name, text))
 		{
 			return s;
 		}
@@ -1060,36 +1104,87 @@ static bool asm_add_location(asm_ctx* ctx, asm_location loc)
 	return true;
 }
 
-/* A growable list of names in the arena. */
-typedef struct asm_names
+/* An open-addressing map from names, compared without regard to case, to a uint32_t, in the arena. A key with no text is an
+   empty slot. */
+typedef struct asm_map
 {
-	dd_string* p;
+	dd_string* keys;
+	uint32_t* values;
+	size_t cap; /* zero, or a power of two */
 	size_t len;
-	size_t cap;
-} asm_names;
+} asm_map;
 
-static bool asm_names_add(dd_arena* a, asm_names* names, dd_string name)
+static uint32_t* asm_map_get(const asm_map* m, dd_string name)
 {
-	dd_string* p = (dd_string*)asm_room(a, names->p, &names->cap, names->len, sizeof name, _Alignof(dd_string));
-	if (p == NULL)
+	size_t i;
+	if (m->cap == 0)
 	{
-		return false;
+		return NULL;
 	}
-	names->p = p;
-	names->p[names->len++] = name;
-	return true;
+	i = asm_hash_ci(name) & (m->cap - 1);
+	while (m->keys[i].p != NULL)
+	{
+		if (asm_eq_ci(m->keys[i], name))
+		{
+			return &m->values[i];
+		}
+		i = (i + 1) & (m->cap - 1);
+	}
+	return NULL;
 }
 
-static bool asm_names_have(const asm_names* names, dd_string name)
+/* The value for name, added as 0 when it has none. Null when the arena is out of room. */
+static uint32_t* asm_map_slot(dd_arena* a, asm_map* m, dd_string name)
 {
-	for (size_t i = 0; i < names->len; ++i)
+	uint32_t* found = asm_map_get(m, name);
+	size_t i;
+	if (found != NULL)
 	{
-		if (dd_string_eq(names->p[i], name))
-		{
-			return true;
-		}
+		return found;
 	}
-	return false;
+	if (m->cap != 0 && (m->keys == NULL || m->values == NULL))
+	{
+		return NULL;
+	}
+	if ((m->len + 1) * 2 > m->cap)
+	{
+		const size_t cap = m->cap != 0 ? m->cap * 2 : 64;
+		dd_string* keys = (dd_string*)dd_arena_array(a, cap, sizeof(dd_string), _Alignof(dd_string));
+		uint32_t* values = (uint32_t*)dd_arena_array(a, cap, sizeof(uint32_t), _Alignof(uint32_t));
+		if (keys == NULL || values == NULL)
+		{
+			return NULL;
+		}
+		for (size_t k = 0; k < m->cap; ++k)
+		{
+			if (m->keys[k].p != NULL)
+			{
+				size_t j = asm_hash_ci(m->keys[k]) & (cap - 1);
+				while (keys[j].p != NULL)
+				{
+					j = (j + 1) & (cap - 1);
+				}
+				keys[j] = m->keys[k];
+				values[j] = m->values[k];
+			}
+		}
+		m->keys = keys;
+		m->values = values;
+		m->cap = cap;
+	}
+	if (m->keys == NULL || m->values == NULL)
+	{
+		return NULL;
+	}
+	i = asm_hash_ci(name) & (m->cap - 1);
+	while (m->keys[i].p != NULL)
+	{
+		i = (i + 1) & (m->cap - 1);
+	}
+	m->keys[i] = name;
+	m->values[i] = 0;
+	m->len += 1;
+	return &m->values[i];
 }
 
 static void asm_record_error(asm_ctx* ctx, dd_string file, int32_t line, dd_string message)
@@ -1142,6 +1237,7 @@ typedef struct asm_expr
 	bool has_addr;
 	int64_t addr;
 	bool strict;
+	uint32_t depth; /* the parentheses and unary operators open around the operand being read */
 } asm_expr;
 
 static asm_eval asm_value(int64_t v)
@@ -1221,7 +1317,22 @@ static asm_eval expr_number(asm_expr* e, dd_string digits, uint32_t base)
 	return asm_value((int64_t)v);
 }
 
-static asm_eval expr_primary(asm_expr* e);
+static asm_eval expr_primary_operand(asm_expr* e);
+
+/* One operand, with the depth of nesting it sits at checked: a source nested past ASM_MAX_EXPR_DEPTH is an error, not a
+   stack overflow. */
+static asm_eval expr_primary(asm_expr* e)
+{
+	asm_eval r;
+	if (e->depth >= ASM_MAX_EXPR_DEPTH)
+	{
+		return asm_fail(dd_string_cstr("expression nested too deeply"));
+	}
+	e->depth += 1;
+	r = expr_primary_operand(e);
+	e->depth -= 1;
+	return r;
+}
 
 static asm_eval expr_product(asm_expr* e)
 {
@@ -1429,7 +1540,7 @@ static asm_eval expr_or(asm_expr* e)
 	return lhs;
 }
 
-static asm_eval expr_primary(asm_expr* e)
+static asm_eval expr_primary_operand(asm_expr* e)
 {
 	uint8_t ch;
 	expr_skip_space(e);
@@ -1584,7 +1695,7 @@ static asm_eval expr_primary(asm_expr* e)
 			++e->pos;
 		}
 		text = c64_string_sub(e->s, start, e->pos - start);
-		sym = asm_find_symbol(e->ctx, asm_upper_copy(e->ctx->a, text));
+		sym = asm_find_symbol_ci(e->ctx, text);
 		if (sym != NULL)
 		{
 			return asm_value(sym->value);
@@ -1607,6 +1718,7 @@ static asm_eval asm_eval_expr(asm_ctx* ctx, dd_string text, bool has_addr, int64
 	e.has_addr = has_addr;
 	e.addr = addr;
 	e.strict = strict;
+	e.depth = 0;
 
 	if (e.s.len == 0)
 	{
@@ -1856,24 +1968,38 @@ static bool asm_add_source_line(asm_ctx* ctx, const asm_source_line* line)
 	return true;
 }
 
-/* Reads a file through the caller's reader, copying what it gives into the arena: the reader's bytes need not outlive
-   the call. */
-static bool asm_read_file(asm_ctx* ctx, dd_string name, dd_string* out)
+/* Reads a file through the caller's reader, copying what it gives into the arena: the reader's bytes need not outlive the
+   call. DD_NOT_FOUND when there is no reader or no such file; DD_LIMIT when the bytes would pass the budget for INCLUDE and
+   INCBIN together, checked before anything is copied. */
+static dd_status asm_read_file(asm_ctx* ctx, dd_string name, dd_string* out)
 {
 	dd_view_u8 data;
 	if (ctx->options == NULL || ctx->options->files.read == NULL)
 	{
-		return false;
+		return DD_NOT_FOUND;
 	}
 	if (ctx->options->files.read(ctx->options->files.ctx, name, &data) != DD_OK)
 	{
-		return false;
+		return DD_NOT_FOUND;
 	}
+	if (data.len > (size_t)ASM_MAX_INCLUDE_BYTES - ctx->include_bytes)
+	{
+		return DD_LIMIT;
+	}
+	ctx->include_bytes += data.len;
 	*out = dd_arena_string(ctx->a, dd_string_make(data.p, data.len));
-	return true;
+	return DD_OK;
 }
 
-/* Adds the lines of source, with the INCLUDEs in them expanded in place. */
+/* Records the error of a budget that ran out at line, and stops the expansion, which unwinds at once. */
+static void asm_expansion_stop(asm_ctx* ctx, dd_string filename, int32_t line, dd_string message)
+{
+	asm_record_error(ctx, filename, line, message);
+	ctx->expansion_stopped = true;
+}
+
+/* Adds the lines of source, with the INCLUDEs in them expanded in place. Every INCLUDE and line counts against its budget,
+   so a source whose INCLUDEs fan out is refused in bounded time and memory, not expanded to its end. */
 static void asm_expand(asm_ctx* ctx, dd_string source, dd_string filename, asm_stack* stack)
 {
 	int32_t line_num = 1;
@@ -1886,7 +2012,7 @@ static void asm_expand(asm_ctx* ctx, dd_string source, dd_string filename, asm_s
 	}
 	stack->names[stack->depth++] = filename;
 
-	for (;;)
+	for (; !ctx->expansion_stopped;)
 	{
 		size_t end = pos;
 		bool more;
@@ -1917,6 +2043,7 @@ static void asm_expand(asm_ctx* ctx, dd_string source, dd_string filename, asm_s
 				dd_string literal;
 				const dd_string inc_name = asm_string_literal(p.operand, &literal) ? literal : asm_trim(p.operand);
 				dd_string text;
+				dd_status status;
 				if (inc_name.len == 0)
 				{
 					asm_record_error(ctx, filename, line_num, dd_string_cstr("INCLUDE requires a filename"));
@@ -1934,15 +2061,35 @@ static void asm_expand(asm_ctx* ctx, dd_string source, dd_string filename, asm_s
 					                          dd_string_cstr("INCLUDE unavailable: no file reader configured for '"),
 					                          inc_name, dd_string_cstr("'")));
 				}
-				else if (asm_read_file(ctx, inc_name, &text))
+				else if (ctx->includes >= ASM_MAX_INCLUDES)
 				{
-					asm_expand(ctx, text, inc_name, stack);
+					asm_expansion_stop(ctx, filename, line_num,
+					                   asm_cat3(ctx->a, dd_string_cstr("INCLUDE expansion too large: more than "),
+					                            asm_i64(ctx->a, ASM_MAX_INCLUDES),
+					                            dd_string_cstr(" INCLUDE statements")));
 				}
 				else
 				{
-					asm_record_error(ctx, filename, line_num,
-					                 asm_cat3(ctx->a, dd_string_cstr("included file not found: '"), inc_name,
-					                          dd_string_cstr("'")));
+					ctx->includes += 1;
+					status = asm_read_file(ctx, inc_name, &text);
+					if (status == DD_OK)
+					{
+						asm_expand(ctx, text, inc_name, stack);
+					}
+					else if (status == DD_LIMIT)
+					{
+						asm_expansion_stop(ctx, filename, line_num,
+						                   asm_cat3(ctx->a,
+						                            dd_string_cstr(
+														"INCLUDE expansion too large: the included files exceed "),
+						                            asm_i64(ctx->a, ASM_MAX_INCLUDE_BYTES), dd_string_cstr(" bytes")));
+					}
+					else
+					{
+						asm_record_error(ctx, filename, line_num,
+						                 asm_cat3(ctx->a, dd_string_cstr("included file not found: '"), inc_name,
+						                          dd_string_cstr("'")));
+					}
 				}
 			}
 			else
@@ -1952,14 +2099,22 @@ static void asm_expand(asm_ctx* ctx, dd_string source, dd_string filename, asm_s
 				sl.line_num = line_num;
 				sl.trimmed = trimmed;
 				sl.label_col = label_col;
-				if (!asm_add_source_line(ctx, &sl))
+				if (ctx->line_count >= ASM_MAX_SOURCE_LINES)
 				{
-					return;
+					asm_expansion_stop(ctx, filename, line_num,
+					                   asm_cat3(ctx->a, dd_string_cstr("source too long: more than "),
+					                            asm_i64(ctx->a, ASM_MAX_SOURCE_LINES),
+					                            dd_string_cstr(" lines after INCLUDE expansion")));
+				}
+				else if (!asm_add_source_line(ctx, &sl))
+				{
+					ctx->expansion_stopped = true;
 				}
 			}
 		}
 
 		if (!more)
+
 		{
 			break;
 		}
@@ -1975,6 +2130,7 @@ static const asm_binary* asm_load_binary(asm_ctx* ctx, dd_string name, dd_string
 	asm_binary b;
 	dd_string data;
 	dd_slice_u8 copy;
+	dd_status status;
 
 	for (size_t i = 0; i < ctx->binary_count; ++i)
 	{
@@ -1991,7 +2147,15 @@ static const asm_binary* asm_load_binary(asm_ctx* ctx, dd_string name, dd_string
 		                          dd_string_cstr("'")));
 		return NULL;
 	}
-	if (!asm_read_file(ctx, name, &data))
+	status = asm_read_file(ctx, name, &data);
+	if (status == DD_LIMIT)
+	{
+		asm_record_error(ctx, file, line,
+		                 asm_cat3(ctx->a, dd_string_cstr("INCBIN: the included files exceed "),
+		                          asm_i64(ctx->a, ASM_MAX_INCLUDE_BYTES), dd_string_cstr(" bytes")));
+		return NULL;
+	}
+	if (status != DD_OK)
 	{
 		asm_record_error(ctx, file, line,
 		                 asm_cat3(ctx->a, dd_string_cstr("file not found: '"), name, dd_string_cstr("'")));
@@ -2492,6 +2656,172 @@ static void asm_pass2_instruction(asm_ctx* ctx, const asm_source_line* ln, const
 	}
 }
 
+/* A pending equate's place in a heap, a min-heap of line indices. */
+static void asm_heap_push(size_t* heap, size_t* len, size_t value)
+{
+	size_t i = (*len)++;
+	while (i > 0)
+	{
+		const size_t parent = (i - 1) / 2;
+		if (heap[parent] <= value)
+		{
+			break;
+		}
+		heap[i] = heap[parent];
+		i = parent;
+	}
+	heap[i] = value;
+}
+
+/* The least index in the heap, which must not be empty. */
+static size_t asm_heap_pop(size_t* heap, size_t* len)
+{
+	const size_t top = heap[0];
+	const size_t last = heap[--*len];
+	size_t i = 0;
+	for (;;)
+	{
+		size_t child = 2 * i + 1;
+		if (child >= *len)
+		{
+			break;
+		}
+		if (child + 1 < *len && heap[child + 1] < heap[child])
+		{
+			child += 1;
+		}
+		if (heap[child] >= last)
+		{
+			break;
+		}
+		heap[i] = heap[child];
+		i = child;
+	}
+	if (*len > 0)
+	{
+		heap[i] = last;
+	}
+	return top;
+}
+
+/* An equate waiting on a name: its index in the equate list, and the next waiter on the same name (its position + 1; 0 ends
+   the list). */
+typedef struct asm_waiter
+{
+	size_t equate;
+	uint32_t next;
+	uint32_t reserved;
+} asm_waiter;
+
+/* Defines the equates in idx whose values resolve, in the order that repeated passes over all of them would define them. An
+   equate that cannot resolve waits on the first name it needs, and is tried again only once that name is defined. A name
+   defined wakes its waiters into the pass under way if they come after the equate that defined it, and into the next pass
+   otherwise, so the work is linear in the names the equates use rather than in the number of passes. idx is ascending and
+   resolved[i] is set for each equate defined. False when the arena is out of room. */
+static bool asm_settle(asm_ctx* ctx, const asm_line* parsed, const asm_source_line* lines, bool* resolved,
+                       const size_t* idx, size_t count)
+{
+	size_t* pass;
+	size_t pass_len = 0;
+	size_t* next;
+	size_t next_len = 0;
+	asm_map waiting = {NULL, NULL, 0, 0};
+	asm_waiter* waiters = NULL;
+	size_t waiter_cap = 0;
+	size_t waiter_len = 0;
+
+	if (count == 0)
+	{
+		return true;
+	}
+	pass = (size_t*)dd_arena_array(ctx->a, count, sizeof(size_t), _Alignof(size_t));
+	next = (size_t*)dd_arena_array(ctx->a, count, sizeof(size_t), _Alignof(size_t));
+	if (pass == NULL || next == NULL)
+	{
+		return false;
+	}
+	for (size_t k = 0; k < count; ++k)
+	{
+		pass[k] = idx[k];
+	}
+	pass_len = count;
+
+	for (;;)
+	{
+		size_t i;
+		asm_eval ev;
+		uint32_t* head;
+		if (pass_len == 0)
+		{
+			if (next_len == 0)
+			{
+				return true;
+			}
+			for (size_t k = 0; k < next_len; ++k)
+			{
+				asm_heap_push(pass, &pass_len, next[k]);
+			}
+			next_len = 0;
+			continue;
+		}
+		i = asm_heap_pop(pass, &pass_len);
+		if (resolved[i])
+		{
+			continue;
+		}
+		ev = asm_eval_expr(ctx, parsed[i].operand, false, 0, false);
+		if (!ev.ok)
+		{
+			continue;
+		}
+		if (!ev.resolved)
+		{
+			if (ev.unresolved.len == 0)
+			{
+				continue;
+			}
+			head = asm_map_slot(ctx->a, &waiting, ev.unresolved);
+			if (head == NULL)
+			{
+				return false;
+			}
+			waiters = (asm_waiter*)asm_room(ctx->a, waiters, &waiter_cap, waiter_len, sizeof(asm_waiter),
+			                                _Alignof(asm_waiter));
+			if (waiters == NULL)
+			{
+				return false;
+			}
+			waiters[waiter_len].equate = i;
+			waiters[waiter_len].next = *head;
+			waiter_len += 1;
+			*head = (uint32_t)waiter_len;
+			continue;
+		}
+		resolved[i] = true;
+		asm_define_symbol(ctx, parsed[i].label, ev.value, true, lines[i].file, lines[i].line_num);
+		head = asm_map_get(&waiting, parsed[i].label);
+		if (head != NULL)
+		{
+			uint32_t w = *head;
+			*head = 0;
+			while (w != 0)
+			{
+				const asm_waiter* waiter = &waiters[w - 1];
+				const size_t e = waiter->equate;
+				w = waiter->next;
+				if (e > i)
+				{
+					asm_heap_push(pass, &pass_len, e);
+				}
+				else
+				{
+					next[next_len++] = e;
+				}
+			}
+		}
+	}
+}
+
 /* Runs the assembly: the pre-pass, pass 1 and pass 2. Its result is left in ctx, for asm_layout to pack. */
 static void asm_run(asm_ctx* ctx, dd_string source, dd_string filename)
 {
@@ -2503,9 +2833,9 @@ static void asm_run(asm_ctx* ctx, dd_string source, dd_string filename)
 	dd_string* line_exprs;
 	size_t* deferred;
 	size_t deferred_count = 0;
-	asm_names seen = {NULL, 0, 0};
-	asm_names dups = {NULL, 0, 0};
-	bool progress;
+	asm_map seen = {NULL, NULL, 0, 0};
+	size_t* pre;
+	size_t pre_count = 0;
 
 	memset(&stack, 0, sizeof stack);
 	asm_expand(ctx, source, filename, &stack);
@@ -2529,52 +2859,45 @@ static void asm_run(asm_ctx* ctx, dd_string source, dd_string filename)
 		parsed[i] = asm_parse_line(ctx->a, ctx->mnemonics, ctx->lines[i].trimmed, ctx->lines[i].label_col);
 	}
 
-	/* Pre-pass: resolve constant equates, iterated to a fixpoint so chained constants defined in any order are ready before
-	   pass 1 sizes zero-page instructions. An equate name defined twice is left to pass 1 to report. */
+	/* Pre-pass: resolve constant equates, so chained constants defined in any order are ready before pass 1 sizes
+	   zero-page instructions. An equate name defined twice is left to pass 1 to report. */
 	for (size_t i = 0; i < n; ++i)
 	{
 		const asm_line* p = &parsed[i];
+		uint32_t* defs;
 		if (p->directive != ASM_DIR_EQU || p->label.len == 0)
 		{
 			continue;
 		}
-		if (asm_names_have(&seen, p->label))
-		{
-			if (!asm_names_have(&dups, p->label) && !asm_names_add(ctx->a, &dups, p->label))
-			{
-				return;
-			}
-		}
-		else if (!asm_names_add(ctx->a, &seen, p->label))
+		defs = asm_map_slot(ctx->a, &seen, p->label);
+		if (defs == NULL)
 		{
 			return;
 		}
+		*defs = *defs == 0 ? 1u : 2u;
 	}
-	progress = true;
-	while (progress)
+	pre = (size_t*)dd_arena_array(ctx->a, n, sizeof(size_t), _Alignof(size_t));
+	if (pre == NULL)
 	{
-		progress = false;
-		for (size_t i = 0; i < n; ++i)
+		return;
+	}
+	for (size_t i = 0; i < n; ++i)
+	{
+		const asm_line* p = &parsed[i];
+		const uint32_t* defs;
+		if (p->directive != ASM_DIR_EQU || p->label.len == 0)
 		{
-			const asm_line* p = &parsed[i];
-			if (resolved[i] || p->directive != ASM_DIR_EQU || p->label.len == 0)
-			{
-				continue;
-			}
-			if (asm_names_have(&dups, p->label))
-			{
-				continue;
-			}
-			{
-				const asm_eval ev = asm_eval_expr(ctx, p->operand, false, 0, false);
-				if (ev.ok && ev.resolved)
-				{
-					asm_define_symbol(ctx, p->label, ev.value, true, ctx->lines[i].file, ctx->lines[i].line_num);
-					resolved[i] = true;
-					progress = true;
-				}
-			}
+			continue;
 		}
+		defs = asm_map_get(&seen, p->label);
+		if (defs != NULL && *defs == 1)
+		{
+			pre[pre_count++] = i;
+		}
+	}
+	if (!asm_settle(ctx, parsed, ctx->lines, resolved, pre, pre_count))
+	{
+		return;
 	}
 
 	/* Pass 1: label addresses, the remaining equates, and each instruction's frozen mode. */
@@ -2667,32 +2990,19 @@ static void asm_run(asm_ctx* ctx, dd_string source, dd_string filename)
 	}
 
 	/* Forward-referenced equates, once every label is known. */
-	progress = true;
-	while (progress && deferred_count != 0)
+	if (!asm_settle(ctx, parsed, ctx->lines, resolved, deferred, deferred_count))
 	{
-		size_t keep = 0;
-		progress = false;
-		for (size_t k = 0; k < deferred_count; ++k)
-		{
-			const size_t idx = deferred[k];
-			const asm_eval ev = asm_eval_expr(ctx, parsed[idx].operand, false, 0, false);
-			if (ev.ok && ev.resolved)
-			{
-				asm_define_symbol(ctx, parsed[idx].label, ev.value, true, ctx->lines[idx].file,
-				                  ctx->lines[idx].line_num);
-				progress = true;
-			}
-			else
-			{
-				deferred[keep++] = idx;
-			}
-		}
-		deferred_count = keep;
+		return;
 	}
 	for (size_t k = 0; k < deferred_count; ++k)
 	{
 		const size_t idx = deferred[k];
-		const asm_eval ev = asm_eval_expr(ctx, parsed[idx].operand, false, 0, true);
+		asm_eval ev;
+		if (resolved[idx])
+		{
+			continue;
+		}
+		ev = asm_eval_expr(ctx, parsed[idx].operand, false, 0, true);
 		asm_record_error(ctx, ctx->lines[idx].file, ctx->lines[idx].line_num,
 		                 ev.ok ? dd_string_cstr("unresolved equate") : ev.error);
 	}
