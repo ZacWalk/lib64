@@ -1,123 +1,80 @@
-#pragma once
+#ifndef LIB64_KEYBOARD_H
+#define LIB64_KEYBOARD_H
 
-// lib64 by Zac Walker
-//
-// The C64's keyboard: its keys by name, where each one sits in the keyboard
-// matrix machine::set_key and queue_key press (machine.h), and the key that
-// types a character. Which host key stands for which C64 key is the host's
-// choice; this is the C64's half of that mapping.
+/* lib64 by Zac Walker
+ *
+ * The C64's keyboard: its keys by name, where each one sits in the keyboard matrix c64_machine_set_key and
+ * c64_machine_queue_key press (machine.h), and the key that types a character. Which host key stands for which C64 key
+ * is the host's choice; this is the C64's half of that mapping.
+ */
 
-#include <array>
-#include <cstdint>
-#include <optional>
+#include "dd.h"
 
-namespace lib64
+#ifdef __cplusplus
+extern "C"
 {
-	// A place in the keyboard matrix: row 0-7 CIA1's port A line, column 0-7 its
-	// port B line.
-	struct key_position
-	{
-		int row = 0;
-		int col = 0;
+#endif
 
-		friend constexpr bool operator==(const key_position&, const key_position&) = default;
-	};
+/* A place in the keyboard matrix: row 0-7 CIA1's port A line, column 0-7 its port B line. */
+typedef struct c64_key_position
+{
+	uint8_t row;
+	uint8_t col;
+} c64_key_position;
 
-	// The C64's keys, by their legends. The 64 keys of the matrix come a row at a
-	// time, so each one's value is its row * 8 + its column. Then come the keys a
-	// host keyboard has that the C64 types with its left shift held: cursor up and
-	// left, F2, F4, F6, F8 and INST. RESTORE is no key of the matrix but a line of
-	// its own, which machine::press_restore pulses.
-	enum class key : std::uint8_t
-	{
-		// clang-format off
-		inst_del,  return_,    cursor_right, f7,       f1,          f3,        f5,       cursor_down,
-		digit_3,   w,          a,            digit_4,  z,           s,         e,        left_shift,
-		digit_5,   r,          d,            digit_6,  c,           f,         t,        x,
-		digit_7,   y,          g,            digit_8,  b,           h,         u,        v,
-		digit_9,   i,          j,            digit_0,  m,           k,         o,        n,
-		plus,      p,          l,            minus,    period,      colon,     at,       comma,
-		pound,     asterisk,   semicolon,    clr_home, right_shift, equals,    up_arrow, slash,
-		digit_1,   left_arrow, ctrl,         digit_2,  space,       commodore, q,        run_stop,
-		// Typed with the left shift held.
-		cursor_up, cursor_left, f2, f4, f6, f8, insert,
-		// clang-format on
-	};
+/* The C64's keys, by their legends. The 64 keys of the matrix come a row at a time, so each one's value is its row * 8
+   plus its column. Then come the keys a host keyboard has that the C64 types with its left shift held: cursor up and
+   left, F2, F4, F6, F8 and INST. RESTORE is no key of the matrix but a line of its own, which c64_machine_press_restore
+   pulses. */
+typedef enum c64_key
+{
+	/* clang-format off */
+	C64_KEY_INST_DEL,  C64_KEY_RETURN,    C64_KEY_CURSOR_RIGHT, C64_KEY_F7,       C64_KEY_F1,          C64_KEY_F3,
+	C64_KEY_F5,        C64_KEY_CURSOR_DOWN,
+	C64_KEY_DIGIT_3,   C64_KEY_W,         C64_KEY_A,            C64_KEY_DIGIT_4,  C64_KEY_Z,           C64_KEY_S,
+	C64_KEY_E,         C64_KEY_LEFT_SHIFT,
+	C64_KEY_DIGIT_5,   C64_KEY_R,         C64_KEY_D,            C64_KEY_DIGIT_6,  C64_KEY_C,           C64_KEY_F,
+	C64_KEY_T,         C64_KEY_X,
+	C64_KEY_DIGIT_7,   C64_KEY_Y,         C64_KEY_G,            C64_KEY_DIGIT_8,  C64_KEY_B,           C64_KEY_H,
+	C64_KEY_U,         C64_KEY_V,
+	C64_KEY_DIGIT_9,   C64_KEY_I,         C64_KEY_J,            C64_KEY_DIGIT_0,  C64_KEY_M,           C64_KEY_K,
+	C64_KEY_O,         C64_KEY_N,
+	C64_KEY_PLUS,      C64_KEY_P,         C64_KEY_L,            C64_KEY_MINUS,    C64_KEY_PERIOD,      C64_KEY_COLON,
+	C64_KEY_AT,        C64_KEY_COMMA,
+	C64_KEY_POUND,     C64_KEY_ASTERISK,  C64_KEY_SEMICOLON,    C64_KEY_CLR_HOME, C64_KEY_RIGHT_SHIFT, C64_KEY_EQUALS,
+	C64_KEY_UP_ARROW,  C64_KEY_SLASH,
+	C64_KEY_DIGIT_1,   C64_KEY_LEFT_ARROW, C64_KEY_CTRL,         C64_KEY_DIGIT_2,  C64_KEY_SPACE,
+		C64_KEY_COMMODORE, C64_KEY_Q,         C64_KEY_RUN_STOP,
+	/* Typed with the left shift held. */
+	C64_KEY_CURSOR_UP, C64_KEY_CURSOR_LEFT, C64_KEY_F2, C64_KEY_F4, C64_KEY_F6, C64_KEY_F8, C64_KEY_INSERT
+	/* clang-format on */
+} c64_key;
 
-	// The positions pressing a key holds down: one, or for a key the C64 types
-	// with shift held, the left shift's and then its own key's. A range of
-	// key_position, to press or let go in turn.
-	struct key_chord
-	{
-		std::array<key_position, 2> positions{};
-		int count = 0;
+enum
+{
+	C64_KEY_COUNT = 71,  /* the keys c64_key names */
+	C64_MATRIX_KEYS = 64 /* those of them that are positions in the matrix */
+};
 
-		constexpr const key_position* begin() const noexcept { return positions.data(); }
-		constexpr const key_position* end() const noexcept { return positions.data() + count; }
-	};
+/* The positions pressing a key holds down: one, or for a key the C64 types with shift held, the left shift's and then its
+   own key's. count is 0 for a value that names no key. */
+typedef struct c64_key_chord
+{
+	c64_key_position positions[2];
+	uint32_t count;
+} c64_key_chord;
 
-	// Where a key is in the matrix: empty for a value that names no key.
-	constexpr key_chord key_positions(const key k) noexcept
-	{
-		const auto at = [](const key matrix_key)
-		{
-			const auto value = static_cast<int>(matrix_key);
-			return key_position{value / 8, value % 8};
-		};
-		const auto shifted = [&at](const key base)
-		{
-			return key_chord{{at(key::left_shift), at(base)}, 2};
-		};
+/* Where a key is in the matrix. */
+c64_key_chord c64_key_positions(c64_key key);
 
-		switch (k)
-		{
-		case key::cursor_up: return shifted(key::cursor_down);
-		case key::cursor_left: return shifted(key::cursor_right);
-		case key::f2: return shifted(key::f1);
-		case key::f4: return shifted(key::f3);
-		case key::f6: return shifted(key::f5);
-		case key::f8: return shifted(key::f7);
-		case key::insert: return shifted(key::inst_del);
-		default: return static_cast<int>(k) < 64 ? key_chord{{at(k)}, 1} : key_chord{};
-		}
-	}
+/* The key that types a character with no shift held: a letter in either case - the C64 starts in upper case - a digit,
+   space, return ('\r' or '\n'), or one of + - * / = @ : ; , . and the C64's own pound sign (U+00A3), up arrow (U+2191)
+   and left arrow (U+2190). False for any other character, a shifted one such as ! or ? among them. A character, not a
+   host's key code. */
+bool c64_key_for_character(uint32_t c, c64_key* out);
 
-	// The key that types a character with no shift held: a letter in either case
-	// - the C64 starts in upper case - a digit, space, return ('\r' or '\n'), or
-	// one of + - * / = @ : ; , . and the C64's own £ (U+00A3), up arrow (U+2191)
-	// and left arrow (U+2190). None for any other character, a shifted one such
-	// as ! or ? among them. A character, not a host's key code.
-	constexpr std::optional<key> key_for_character(const char32_t c) noexcept
-	{
-		constexpr std::array letters = {key::a, key::b, key::c, key::d, key::e, key::f, key::g, key::h, key::i,
-		                                key::j, key::k, key::l, key::m, key::n, key::o, key::p, key::q, key::r,
-		                                key::s, key::t, key::u, key::v, key::w, key::x, key::y, key::z};
-		constexpr std::array digits = {key::digit_0, key::digit_1, key::digit_2, key::digit_3, key::digit_4,
-		                               key::digit_5, key::digit_6, key::digit_7, key::digit_8, key::digit_9};
-
-		if (c >= U'a' && c <= U'z') return letters[c - U'a'];
-		if (c >= U'A' && c <= U'Z') return letters[c - U'A'];
-		if (c >= U'0' && c <= U'9') return digits[c - U'0'];
-
-		switch (c)
-		{
-		case U' ': return key::space;
-		case U'\r':
-		case U'\n': return key::return_;
-		case U'+': return key::plus;
-		case U'-': return key::minus;
-		case U'*': return key::asterisk;
-		case U'/': return key::slash;
-		case U'=': return key::equals;
-		case U'@': return key::at;
-		case U':': return key::colon;
-		case U';': return key::semicolon;
-		case U',': return key::comma;
-		case U'.': return key::period;
-		case U'\u00A3': return key::pound;
-		case U'\u2191': return key::up_arrow;
-		case U'\u2190': return key::left_arrow;
-		default: return std::nullopt;
-		}
-	}
+#ifdef __cplusplus
 }
+#endif
+
+#endif

@@ -14,7 +14,9 @@ Commands:
   test          Build and run CTest for Debug and Release
   test-debug    Build and run CTest for Debug
   test-release  Build and run CTest for Release
-  run           Build Release and launch app8bit
+  asan          Build isolated sanitizer Debug and run CTest
+  run           Build Release and launch app8bit (CPU default; -gpu or -cpu)
+  vs            Open this folder in Visual Studio
   clean         Remove Windows build directories
   fmt           Run clang-format on repo sources
   env           Import the MSVC compiler environment into this shell
@@ -61,7 +63,8 @@ if ($cmd -eq 'env') {
 }
 
 function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
-    & $Exe @Arguments
+    if ($Arguments -like '-tool:*') { & $Exe @Arguments | Write-Output }
+    else { & $Exe @Arguments }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
@@ -79,19 +82,34 @@ function Test-Config([string]$BuildPreset, [string]$TestPreset, [string[]]$Extra
 Push-Location $PSScriptRoot
 try {
     switch ($cmd) {
+        'vs'           {
+            if ($rest.Count -gt 0) { throw 'vs does not accept arguments.' }
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (-not (Test-Path -LiteralPath $vswhere)) { throw 'Visual Studio installer (vswhere.exe) not found.' }
+            $devenv = & $vswhere -latest -find 'Common7\IDE\devenv.exe'
+            if ($LASTEXITCODE -ne 0) { throw "vswhere failed with exit code $LASTEXITCODE." }
+            if (-not $devenv) { throw 'Visual Studio IDE not found. Build Tools alone cannot open a folder.' }
+            Start-Process -FilePath $devenv -ArgumentList ('"{0}"' -f $PSScriptRoot) -WorkingDirectory $PSScriptRoot
+        }
         'build'        { Build-Config 'debug' $rest; Build-Config 'release' $rest }
         'debug'        { Build-Config 'debug' $rest }
         'release'      { Build-Config 'release' $rest }
         'test'         { Test-Config 'debug' 'debug' $rest; Test-Config 'release' 'release' $rest }
         'test-debug'   { Test-Config 'debug' 'debug' $rest }
         'test-release' { Test-Config 'release' 'release' $rest }
-        'run'          { Build-Config 'release' @(); Invoke-Checked (Join-Path $PSScriptRoot 'bin\app8bit64r.exe') $rest }
+        'asan'         { Test-Config 'windows-asan' 'windows-asan' $rest }
+        'run'          {
+            Enter-Msvc
+            Invoke-Checked cmake @('--preset', 'release', '-DLIB64_APPS=ON')
+            Invoke-Checked cmake @('--build', '--preset', 'release', '--target', 'app8bit')
+            Invoke-Checked (Join-Path $PSScriptRoot 'bin\app8bit64r.exe') $rest
+        }
         'clean'        { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build\x64-windows }
         'fmt'          {
             $cf = Get-Command clang-format -ErrorAction SilentlyContinue
             if (-not $cf) { throw 'clang-format not found on PATH.' }
-            $files = Get-ChildItem include, src, app, tests -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Extension -in @('.h', '.hpp', '.c', '.cpp', '.mm') } |
+            $files = Get-ChildItem include, src, host, app, tests, examples -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -in @('.h', '.c') } |
                 Select-Object -ExpandProperty FullName
             if ($files) { Invoke-Checked $cf.Source (@('-i') + $files) }
         }

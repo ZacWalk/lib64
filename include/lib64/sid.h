@@ -1,65 +1,79 @@
-#pragma once
+#ifndef LIB64_SID_H
+#define LIB64_SID_H
 
-// lib64 by Zac Walker
-//
-// SID tunes and the SID chip as a host sees them: the clocks the machine runs
-// at, a PSID/RSID tune's header, and what a SID monitor shows. A tune is played
-// by lib64::machine::load_sid (machine.h).
+/* lib64 by Zac Walker
+ *
+ * SID tunes and the SID chip as a host sees them: the clocks the machine runs at, a PSID or RSID tune's header, and what
+ * a SID monitor shows. A tune is played by c64_machine_load_sid (machine.h).
+ */
 
-#include "lib64/result.h"
+#include "dd.h"
 
-#include <cstdint>
-#include <span>
-#include <string>
-
-namespace lib64
+#ifdef __cplusplus
+extern "C"
 {
-	// The CPU clock a PAL C64 runs at, and an NTSC one's. The machine is PAL; a
-	// tune whose header asks for NTSC has its SID clocked at the NTSC rate, so it
-	// keeps its pitch.
-	inline constexpr std::uint32_t pal_clock_hz = 985248;
-	inline constexpr std::uint32_t ntsc_clock_hz = 1022727;
+#endif
 
-	// The two SID models. They differ in their filters and their output level.
-	enum class sid_model : std::uint8_t
-	{
-		mos6581,
-		mos8580,
-	};
+enum
+{
+	/* The CPU clock a PAL C64 runs at, and an NTSC one's. The machine is PAL; a tune whose header asks for NTSC has its
+	   SID clocked at the NTSC rate, so it keeps its pitch. */
+	C64_PAL_CLOCK_HZ = 985248,
+	C64_NTSC_CLOCK_HZ = 1022727,
+	/* A tune header's text field: 32 bytes and a terminator. */
+	C64_SID_TUNE_TEXT_CAP = 33
+};
 
-	// A PSID or RSID tune's header, as read_sid_tune reads it: enough to list or
-	// index a tune without playing it. The text fields are trimmed, with anything
-	// unprintable as a space.
-	struct sid_tune
-	{
-		bool rsid = false;
-		int version = 0;
-		std::string title;
-		std::string author;
-		std::string released;
-		int songs = 1;                  // 1-256
-		int start_song = 1;             // 1-based, within 1..songs
-		bool chip_8580 = false;         // the model the header asks for; otherwise a 6581
-		bool ntsc = false;              // the clock the header asks for; otherwise PAL
-		std::uint16_t load_address = 0; // where the tune's image lands, after an address embedded in it
-		std::uint16_t init_address = 0;
-		std::uint16_t play_address = 0; // 0 when the tune installs its own interrupt
-	};
+/* The two SID models. They differ in their filters and their output level. */
+typedef enum c64_sid_model
+{
+	C64_SID_MOS6581,
+	C64_SID_MOS8580
+} c64_sid_model;
 
-	// Reads a tune's header. Accepts exactly the files load_sid plays: unrecognised
-	// without a PSID or RSID signature, truncated when cut short of its header or
-	// of the program it holds, malformed when the program would not fit in memory.
-	result<sid_tune> read_sid_tune(std::span<const std::uint8_t> file);
+/* A PSID or RSID tune's header, as c64_read_sid_tune reads it: enough to list or index a tune without playing it. Its
+   texts are trimmed, with anything unprintable as a space, NUL-terminated and read with the accessors below. */
+typedef struct c64_sid_tune
+{
+	uint32_t songs;      /* 1-256 */
+	uint32_t start_song; /* 1-based, within 1..songs */
+	uint32_t version;
+	uint16_t load_address; /* where the tune's image lands, after an address embedded in it */
+	uint16_t init_address;
+	uint16_t play_address; /* 0 when the tune installs its own interrupt */
+	bool rsid;             /* an RSID; otherwise a PSID */
+	bool chip_8580;        /* the header asks for an 8580; otherwise a 6581 */
+	bool ntsc;             /* the header asks for NTSC's clock; otherwise PAL's */
+	uint8_t title_len;
+	uint8_t author_len;
+	uint8_t released_len;
+	char title[C64_SID_TUNE_TEXT_CAP];
+	char author[C64_SID_TUNE_TEXT_CAP];
+	char released[C64_SID_TUNE_TEXT_CAP];
+} c64_sid_tune;
 
-	// What a SID monitor shows. The chip's registers are write-only, so regs holds
-	// the last value the CPU wrote to each; envelope is each voice's live level,
-	// which advances only while audio is generated; writes counts the CPU's writes
-	// to each register over the machine's life, so the difference between two
-	// snapshots is the activity between them.
-	struct sid_snapshot
-	{
-		std::uint8_t regs[32] = {};
-		std::uint8_t envelope[3] = {};
-		std::uint32_t writes[32] = {};
-	};
+/* The texts, which live in the tune. */
+dd_string c64_sid_tune_title(const c64_sid_tune* tune);
+dd_string c64_sid_tune_author(const c64_sid_tune* tune);
+dd_string c64_sid_tune_released(const c64_sid_tune* tune);
+
+/* Reads a tune's header into *out. Accepts exactly the files c64_machine_load_sid plays: DD_UNSUPPORTED without a PSID or
+   RSID signature, DD_TRUNCATED when cut short of its header or of the program it holds, DD_MALFORMED when the program
+   would not fit in memory. */
+dd_status c64_read_sid_tune(dd_view_u8 file, c64_sid_tune* out);
+
+/* What a SID monitor shows. The chip's registers are write-only, so regs holds the last value the CPU wrote to each;
+   envelope is each voice's live level, which advances only while sound is generated; writes counts the CPU's writes to
+   each register over the machine's life, so the difference between two snapshots is the activity between them. */
+typedef struct c64_sid_snapshot
+{
+	uint8_t regs[32];
+	uint8_t envelope[3];
+	uint32_t writes[32];
+} c64_sid_snapshot;
+
+#ifdef __cplusplus
 }
+#endif
+
+#endif

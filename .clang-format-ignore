@@ -1,1 +1,5 @@
-src/rom-*.cpp
+# The ROM images, byte tables kept as they were made: never formatted.
+src/rom-*.c
+# Vendored from the dd repository byte for byte, as the dd-h test holds them: never formatted here.
+include/dd.h
+tests/dd_test.h

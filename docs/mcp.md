@@ -7,14 +7,15 @@ raw binaries and SID tunes, drive inputs deterministically, set symbolic
 breakpoints and watchpoints, profile CPU cycles, save/restore snapshots and
 inspect full 6510/VIC-II/CIA/SID/memory state. The shared protocol, switches,
 generic tools, `-tool:` mode and Python client belong to
-[libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md).
+[libdesktop's docs/mcp.md](../../libdesktop/docs/mcp.md).
 
 ## Configuration
 
-Register `app8bit64r.exe` (or `./bin/app8bit64r` on Linux/macOS) as a stdio MCP
-server. Add `write` for stepping, breakpoints/watchpoints, memory writes,
-scripted runs, snapshots, PRG export, joystick and `ui_input`/`ui_act`, and
-`capture` for screenshots. Optionally append a C64 media or `.asm` path to `args`.
+Register `app8bit64r.exe` (`./bin/app8bit64r` on Linux, `./bin/app8bit64r.app/Contents/MacOS/app8bit64r` on
+macOS) as a stdio MCP server. It uses the bundled ROMs unless you set `LIB64_ROM_DIR` to an
+[alternate ROM directory](app.md). Add `write` for stepping, breakpoints/watchpoints, memory writes,
+scripted runs, snapshots, PRG export, joystick and the generic tools that act -
+`act`, `press`, `keys`, `type_text`, `run_command` - and `capture` for screenshots. Optionally append a C64 media or `.asm` path to `args`.
 
 **VS Code (`.vscode/mcp.json`):**
 
@@ -51,9 +52,9 @@ untouched. Pass `-mcp-ui:visible` to watch the emulated C64 on the desktop.
 
 | Tier | Allows in lib64 |
 |------|-----------------|
-| (none) | `status`, `help`, `ui_state`, `ui_controls`, `command_list`, `command_run` (Reset, Pause, Eject, Debug stepping/reload, Input mode, View mode: `view_play`, `view_simple_debugger`, `view_advanced_debugger`, `view_overlays`), `c64_open` (except `export_prg`), `c64_list`, `c64_type`, `c64_wait`, `c64_sid`, `c64_debug`, `diagnostics`, `log_read` |
-| `write` | `c64_open` (`export_prg`), `c64_joystick`, `c64_step`, `c64_run_script`, `c64_memory`, `c64_trap`, `c64_snapshot`, `ui_act`, `ui_input` |
-| `capture` | `screenshot` (captures the 384×272 VIC-II frame and optional debug panel) |
+| (none) | `status`, `help`, `diagnostics`, `list_windows`, `snapshot`, `wait_until_idle`, `log_read`, `job_wait`, `job_cancel`, `c64_open` (except `export_prg`), `c64_list`, `c64_type`, `c64_wait`, `c64_sid`, `c64_debug` |
+| `write` | `run_command` (Open, Eject, Reset, Pause, the Debug menu's steps and Reload, the Input menu, the View menu: `view_play`, `view_simple_debugger`, `view_advanced_debugger`, `view_debug_panel`, `view_overlays`, Help), `act`, `press`, `set_text`, `keys`, `type_text`, `resize_window`, `window_command`, `c64_open` (`export_prg`), `c64_joystick`, `c64_step`, `c64_run_script`, `c64_memory`, `c64_trap`, `c64_snapshot` |
+| `capture` | `screenshot` (a picture of the window as last drawn: the C64's screen and any debugger shown) |
 | Refused | `file_exit` (left to a user watching `-mcp-ui:visible`; close stdin to end the session) |
 
 ## Application tools
@@ -73,11 +74,21 @@ untouched. Pass `-mcp-ui:visible` to watch the emulated C64 on the desktop.
 | `c64_trap` | `write` | Manages symbolic execution breakpoints (`ignore_count`, `temporary`), memory watchpoints (`write`, `read`, `change`, `rw`, `read_change`, optional `value` filter), `break_on_brk`, `break_on_jam`, and the instruction trace ring buffer (`trace_enabled`, `trace_size`) |
 | `c64_snapshot` | `write` | Saves, restores, lists or deletes complete in-memory C64 hardware state snapshots without disturbing active breakpoints or watchpoints |
 
-`ui_state` reports `media`, `kind`, `disk`, `cartridge`, `arrow_keys`, `paused`,
+`status` reports, beside libdesktop's own members, `media`, `kind`, `disk`,
+`cartridge`, `arrow_keys`, `paused`,
 `debug_mode` (`play`, `simple` or `advanced`), `debug_panel`, `overlays`,
 `audio`, `frame`, `sid_model`, `symbols`, `last_stop_reason`/
 `last_stop_pc` (when stopped on a trap), `song`/`songs` (while a SID plays) and,
-in text modes, the full 40×25 `screen` text.
+in text modes, the full 40×25 `screen` text; the tools that act answer with the
+same members.
+
+The window's views, as `snapshot` and `act` name them: `menu` (the menu bar),
+`screen` (the C64's picture, a canvas whose snapshot holds the text screen),
+`panel` (the Simple debugger, a canvas whose snapshot holds its lines),
+`debugger` (the Advanced workbench: its toolbar, telemetry, and tabs of code,
+memory, chips and traps) and `message` (a dialog: Keyboard, About, or what could
+not be done). Keys reach the C64 through `keys` while `screen` has the keyboard,
+by position as the desktop's do: Esc is RUN/STOP, Page Up RESTORE.
 
 ## Example workflows
 
@@ -101,9 +112,9 @@ in text modes, the full 40×25 `screen` text.
 ## Testing
 
 ```powershell
-.\dd.ps1 test -L headless               # runs lib64_emulator, lib64_host, lib64_app_headless, app8bit-agent and app8bit-mcp
+.\dd.ps1 test -L headless               # the suites, lib64-host, lib64_app_headless, app8bit-agent and app8bit-mcp
 ```
 
 `app8bit-agent` runs libdesktop's smoke test and `app8bit-mcp`
-([test/test_mcp_session.py](../test/test_mcp_session.py)) exercises all twelve
+([tests/test_mcp_session.py](../tests/test_mcp_session.py)) exercises all twelve
 `c64_*` tools headlessly.
