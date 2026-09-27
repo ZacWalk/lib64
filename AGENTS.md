@@ -80,9 +80,12 @@ Run from the repository root: `.\dd.ps1 <command>` in PowerShell on Windows, `./
 1. Build: `.\dd.ps1 build`. Warnings are errors.
 2. Test what the change touches: `ctest --preset debug -R lib64-<suite>`; then `.\dd.ps1 test`.
 3. Format: `.\dd.ps1 fmt`.
-4. After a change to the core or a public header, `.\dd.ps1 asan`, then build and test diffractor and imagewalker.
+4. After a change to the core or a public header, `.\dd.ps1 asan` and, on Linux or in WSL, `./dd asan`,
+   then build and test diffractor and imagewalker.
    After a change to app8bit's tools, `docs/mcp.md` must still match `app/agent.c`; its tests need Python 3.9.
-5. Report the commands you ran, what failed, and the platforms you did not check.
+5. CI makes one Release build on Windows x64, Linux x64 and Linux ARM64. The sanitizers and the
+   [32-bit build](docs/building.md) are run by hand; run both before a release.
+6. Report the commands you ran, what failed, and the platforms you did not check.
 
 ## Documents
 
