@@ -109,6 +109,8 @@ struct c64_session
 
 	uint8_t* file; /* from alloc: the bytes the machine holds while it runs them */
 	size_t file_len;
+	uint8_t* given; /* from alloc: the bytes the config gave, until the machine starts them */
+	size_t given_len;
 
 	int16_t pcm[C64_SESSION_FRAME_SAMPLES];
 	uint8_t audio_bytes[AUDIO_CHUNK_BYTES];
@@ -167,6 +169,22 @@ static void copy_text(uint8_t* to, size_t* to_len, dd_view_u8 from)
 	*to_len = from.len;
 }
 
+static void release_file(c64_session* s)
+{
+	if (s->file != NULL)
+	{
+		dd_free(s->alloc, s->file, s->file_len);
+	}
+	if (s->given != NULL)
+	{
+		dd_free(s->alloc, s->given, s->given_len);
+	}
+	s->file = NULL;
+	s->file_len = 0;
+	s->given = NULL;
+	s->given_len = 0;
+}
+
 dd_status c64_session_init(dd_slice_u8 block, const c64_session_config* config, c64_session** out)
 {
 	size_t offset = 0;
@@ -183,6 +201,10 @@ dd_status c64_session_init(dd_slice_u8 block, const c64_session_config* config, 
 	if (block.len < total)
 	{
 		return DD_TOO_SMALL;
+	}
+	if (config->file.len >= (size_t)C64_SESSION_FILE_LIMIT)
+	{
+		return DD_TOO_LARGE;
 	}
 	s = (c64_session*)block.p;
 	memset(s, 0, sizeof *s);
@@ -211,9 +233,19 @@ dd_status c64_session_init(dd_slice_u8 block, const c64_session_config* config, 
 	{
 		return status;
 	}
+	if (config->file.len != 0)
+	{
+		s->given = (uint8_t*)dd_alloc(s->alloc, config->file.len);
+		if (s->given == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+		copy_text(s->given, &s->given_len, config->file);
+	}
 	status = sys_event_init(&s->wake, false, false, NULL);
 	if (status != DD_OK)
 	{
+		release_file(s);
 		return status;
 	}
 	*out = s;
@@ -240,16 +272,6 @@ dd_status c64_session_create(const c64_session_config* config, const dd_allocato
 		dd_free(alloc, block, size);
 	}
 	return status;
-}
-
-static void release_file(c64_session* s)
-{
-	if (s->file != NULL)
-	{
-		dd_free(s->alloc, s->file, s->file_len);
-	}
-	s->file = NULL;
-	s->file_len = 0;
 }
 
 static void join_thread(c64_session* s)
@@ -446,8 +468,7 @@ dd_status c64_session_read_picture(c64_session* session, dd_image_slice out, uin
 
 /* ---- The file ---------------------------------------------------------------------------------------------------- */
 
-/* The file's bytes, read whole into a block of the allocator's: a host took a file under 4 MiB and refused one of 4
-   MiB or more. */
+/* The file's bytes, read whole into a block of the allocator's: one of C64_SESSION_FILE_LIMIT or more is refused. */
 static dd_status read_file(c64_session* s, dd_slice_u8* out)
 {
 	const dd_string path = dd_string_make(s->path, s->path_len);
@@ -492,19 +513,31 @@ dd_status c64_session_boot(c64_session* session, c64_machine* m)
 	{
 		return DD_EXISTS;
 	}
-	status = read_file(session, &file);
-	if (status != DD_OK)
+	if (session->given != NULL)
 	{
-		return status;
+		file = dd_slice_u8_make(session->given, session->given_len);
+	}
+	else
+	{
+		status = read_file(session, &file);
+		if (status != DD_OK)
+		{
+			return status;
+		}
 	}
 	status = c64_machine_autostart(m, dd_slice_u8_view(file), dd_view_u8_make(session->entry, session->entry_len));
 	if (status != DD_OK)
 	{
-		dd_free(session->alloc, file.p, file.len);
+		if (session->given == NULL)
+		{
+			dd_free(session->alloc, file.p, file.len);
+		}
 		return status;
 	}
 	session->file = file.p;
 	session->file_len = file.len;
+	session->given = NULL;
+	session->given_len = 0;
 	return c64_machine_set_picture(m, drawing_slice(session));
 }
 
@@ -714,11 +747,12 @@ static void run_machine(c64_session* s)
 	while (sys_atomic_load_u32(&s->stopping) == 0)
 	{
 		double wait;
-		/* The boot and the load run unpaced and silent; the program starts at the machine's own speed. */
-		if (warping && !c64_machine_autostarting(m))
+		/* The boot and the load run unpaced and silent, as a tape's next part does; the program runs at the machine's
+		   own speed. */
+		if (warping != c64_machine_autostarting(m))
 		{
-			warping = false;
-			c64_machine_set_audio_enabled(m, has_audio);
+			warping = !warping;
+			c64_machine_set_audio_enabled(m, has_audio && !warping);
 			next = now_seconds();
 		}
 		if (warping)

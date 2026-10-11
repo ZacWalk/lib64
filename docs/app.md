@@ -5,14 +5,13 @@ A small Commodore 64 for Windows, Linux and macOS on
 the library in C17 on libdesktop's views. [building.md](building.md) says how to build and start it,
 [design.md](design.md#app8bit) how it is put together.
 
-The app boots with [open-source ROMs](open-roms.md) by default, loaded from
-`roms/` beside the executable (inside `Contents/Resources/` on macOS). Some
-programs expect the original Commodore ROMs and may behave differently.
-To override the bundled set, set `LIB64_ROM_DIR` to a directory containing
+The app boots with [open-source ROMs](open-roms.md) built into its
+executable. Some programs expect the original Commodore ROMs and may behave
+differently. To use another set, set `LIB64_ROM_DIR` to a directory containing
 `kernal.rom` and `basic.rom` (8,192 bytes each) and `char.rom` (4,096 bytes).
 
 Open a `.asm`, `.s`, `.bas`, `.prg`, `.p00`, `.t64`, `.crt`, `.sid`, `.d64`,
-`.d71` or `.d81` through **File > Open**, by dropping it on the window, or on
+`.d71`, `.d81`, `.g64` or `.lnx` through **File > Open**, by dropping it on the window, or on
 the command line. Assembly files (`.asm`/`.s`/`.a`/`.6502`) are assembled
 directly by lib64's two-pass 6502 assembler and entered as `SYS` does; `.bas`
 files are tokenized as Commodore BASIC V2. Binary media is told apart by its

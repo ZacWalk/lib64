@@ -23,8 +23,11 @@ dd drives x64 only, so a 32-bit build enters the x86 MSVC environment itself:
 
 ```powershell
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-& $env:ComSpec /c "call `"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64_x86 >nul && cmake -S . -B build\x86-windows\release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl && cmake --build build\x86-windows\release && ctest --test-dir build\x86-windows\release"
+& $env:ComSpec /c "call `"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64_x86 >nul && cmake -S . -B build\x86-windows\release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl && cmake --build build\x86-windows\release && ctest --test-dir build\x86-windows\release"
 ```
+
+The `release` preset links the C runtime statically (`CMAKE_MSVC_RUNTIME_LIBRARY`), so app8bit needs no Visual C++
+Redistributable. A host that builds lib64 as a subproject chooses its own.
 
 Every first-party C target builds with `dd_c_target` (`cmake/dd-c.cmake`):
 [dd's warnings](../../dd/docs/c.md#warnings), as errors. `-DDD_WERROR=OFF` reports them without stopping the build,
@@ -58,14 +61,14 @@ Executables land in `bin/`, with `.exe` on Windows:
 A 32-bit build names them `lib64_tests32*`, `app8bit32*` and `lib64_host_tests32*`. The host and the app build
 against the libdesktop checkout beside this one, or against the revision in `cmake/dd-dependencies.json` when
 configured with `-DDD_SIBLINGS=OFF`. That pin does not provide libdesktop's C libraries, so an app build needs the
-sibling. `.\dd.ps1 run` (or `./dd run`) builds and starts the app with its [bundled open-source ROMs](open-roms.md).
+sibling. `.\dd.ps1 run` (or `./dd run`) builds and starts the app with its [built-in open-source ROMs](open-roms.md).
 Only the desktop build fetches them.
 
 ## Staging the desktop app
 
 After building with `-DLIB64_APPS=ON`, run `cmake --install <build-dir> --prefix <staging-dir>`, and distribute the
 whole staging folder: the executable or macOS bundle, the
-[replaceable ROMs with their source and licences](open-roms.md), lib64's `LICENSE`, `docs/app.md`, and libdesktop's
+[source and licences of its open-source ROMs](open-roms.md), lib64's `LICENSE`, `docs/app.md`, and libdesktop's
 licence as `share/lib64/libdesktop.LICENSE`. It holds neither the Commodore ROM images of `lib64::roms` nor the test
 media. libdesktop is under the MPL-2.0: whoever distributes the app tells its recipients where to get the libdesktop
 source it is built from ([libdesktop's licence](../../libdesktop/README.md#licence)).
@@ -104,7 +107,7 @@ With the host and the app enabled, also:
   handshake, the generic and C64 tools, controls and commands, a screenshot and the end of the session, out of sight.
   They need Python 3.9 or later.
 
-The app's tests run with `LIB64_ROM_DIR` empty, so they use the bundled ROMs. Presets show successful output too.
+The app's tests run with `LIB64_ROM_DIR` empty, so they use the built-in ROMs. Presets show successful output too.
 After building, `ctest --preset debug -L headless -V --no-tests=error` reruns without rebuilding (`release` or
 `linux-release` as appropriate).
 
@@ -125,7 +128,7 @@ only Python's standard library and the vendored `tools\iconlib.py`. `python tool
 | The presets, and the wrappers that drive them | `CMakePresets.json`, `dd.ps1`, `dd` |
 | dd's C settings and checks | `cmake/dd-c.cmake`, `cmake/dd-h.cmake`, `cmake/alloc-sites.cmake` |
 | The pins and how they are fetched | `cmake/dd-dependencies.json`, `cmake/dependencies.cmake` |
-| `lib64/version.h` | `cmake/version.h.in` |
+| `lib64/version.h`, and the ROMs built into the app | `cmake/version.h.in`, `cmake/open_roms.c.in` |
 | CI, and the desktop gate | `.github/workflows/build.yml` |
 | The suites, fixtures and agent test | `tests/`, `tests/data/`, `tests/test_mcp_session.py` |
 | The icon | `tools/generate_icon.py`, `tools/iconlib.py`, `tools/test_generate_icon.py` |

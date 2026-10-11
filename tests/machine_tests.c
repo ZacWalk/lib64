@@ -478,6 +478,7 @@ static void test_cartridge_banked_out(dd_test* t)
 		const uint8_t rom_byte = c64_state_ram_read(&m->st, 0x8000);
 		uint8_t ram_byte;
 		c64_state_ram_write(&m->st, 0x8000, (uint8_t)(rom_byte ^ 0xFF));
+		c64_state_ram_write(&m->st, 0x0000, 0x2F); /* the port's lines are outputs, as the KERNAL's IOINIT sets them */
 		c64_state_ram_write(&m->st, 0x0001, 0x34); /* all RAM: no BASIC, KERNAL or ROML */
 		ram_byte = c64_state_ram_read(&m->st, 0x8000);
 		c64_state_ram_write(&m->st, 0x0001, 0x37);
@@ -769,6 +770,62 @@ static void test_crt_line_levels(dd_test* t)
 	c64_test_bytes_free(t, &crt);
 }
 
+/* A reset leaves the processor port's lines inputs, pulled high: a program that starts there and writes $01 before $00
+   keeps the ROMs and the I/O until it makes them outputs. */
+static void test_port_at_reset(dd_test* t)
+{
+	c64_machine* m = c64_test_machine(t);
+	c64_machine_state* s;
+	uint8_t inputs;
+	if (m == NULL)
+	{
+		return;
+	}
+	s = &m->st;
+	s->RAM[0xE000] = (uint8_t)~c64_roms_builtin().kernal.p[0];
+	c64_state_ram_write(s, 0x0001, 0x34);
+	inputs = c64_state_ram_read(s, 0xE000);
+	c64_state_ram_write(s, 0x0000, 0x2F);
+	(void)dd_test_expect(t, inputs == c64_roms_builtin().kernal.p[0] && c64_state_ram_read(s, 0xE000) == s->RAM[0xE000],
+	                     "after a reset $01 banks nothing out until $00 makes its lines outputs", __FILE__, __LINE__);
+	c64_test_free(t, m);
+}
+
+/* CRTs whose stated lengths are wrong in the ways real ones are: what the file holds says what they mean. */
+static void test_crt_wrong_lengths(dd_test* t)
+{
+	static const test_chip chips[] = {{0, 0x8000, 0x2000, 0x80}};
+	static const struct
+	{
+		size_t at;
+		uint8_t value;
+		uint8_t rom_size_high;
+		const char* what;
+	} wrong[] = {
+		{0x13, 0x20, 0x20, "a header said to be $20 long is $40, as all are"},
+		{0x40 + 6, 0x40, 0x40, "an 8K chip said to be 16K is the 8K there is"},
+		{0x40 + 6, 0x40, 0x20, "and so is one in a 16K packet"},
+		{0x40 + 6, 0x10, 0x20, "a last packet said to be shorter than its chip holds the chip"},
+	};
+	c64_test_bytes crt = make_crt(t, 0, 0, 1, chips, sizeof chips / sizeof chips[0]);
+	c64_machine* m = crt.p != NULL ? c64_test_machine(t) : NULL;
+	for (size_t i = 0; m != NULL && i < sizeof wrong / sizeof wrong[0]; ++i)
+	{
+		const uint8_t kept = crt.p[wrong[i].at];
+		crt.p[wrong[i].at] = wrong[i].value;
+		crt.p[0x40 + 14] = wrong[i].rom_size_high;
+		(void)dd_test_expect(t,
+		                     c64_machine_load_crt(m, c64_test_bytes_view(crt)) == DD_OK &&
+		                         c64_state_ram_read(&m->st, 0x9FFF) == 0x80,
+		                     wrong[i].what, __FILE__, __LINE__);
+		DD_EXPECT_STATUS(t, DD_TRUNCATED, c64_machine_load_crt(m, dd_view_u8_make(crt.p, crt.len - 1)));
+		crt.p[wrong[i].at] = kept;
+		crt.p[0x40 + 14] = 0x20;
+	}
+	c64_test_free(t, m);
+	c64_test_bytes_free(t, &crt);
+}
+
 /* The RAM under $D000-$DFFF keeps what a program writes there without touching the chips. */
 static void test_ram_under_io(dd_test* t)
 {
@@ -781,6 +838,7 @@ static void test_ram_under_io(dd_test* t)
 	}
 	s = &m->st;
 	c64_state_ram_write(s, 0xD020, 0x05); /* a green border, I/O banked in */
+	c64_state_ram_write(s, 0x0000, 0x2F); /* the port's lines are outputs, as the KERNAL's IOINIT sets them */
 	c64_state_ram_write(s, 0x0001, 0x34); /* all RAM */
 	c64_state_ram_write(s, 0xD020, 0xAA);
 	c64_state_ram_write(s, 0xD800, 0x55);
@@ -911,6 +969,8 @@ static const dd_test_case cases[] = {
 	{"zaxxon", test_zaxxon},
 	{"rgcd", test_rgcd},
 	{"crt_line_levels", test_crt_line_levels},
+	{"port_at_reset", test_port_at_reset},
+	{"crt_wrong_lengths", test_crt_wrong_lengths},
 	{"ram_under_io", test_ram_under_io},
 	{"external_irq", test_external_irq},
 };

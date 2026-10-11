@@ -207,15 +207,16 @@ bool c64_cia_fits(dd_view_u8 cia);
    state, which a snapshot carries. */
 typedef enum c64_medium
 {
-	C64_MEDIUM_DISK,   /* a mounted D64, D71 or D81 image */
-	C64_MEDIUM_CART,   /* an inserted CRT image, which the cartridge's chips refer into by offset */
-	C64_MEDIUM_TUNE,   /* a playing SID tune's file, which the player restarts sub-tunes from */
-	C64_MEDIUM_PROGRAM /* a program waiting to be put in memory by LOAD"",8,1: its bytes, without the load address */
+	C64_MEDIUM_DISK,    /* a mounted D64, D71 or D81 image */
+	C64_MEDIUM_CART,    /* an inserted CRT image, which the cartridge's chips refer into by offset */
+	C64_MEDIUM_TUNE,    /* a playing SID tune's file, which the player restarts sub-tunes from */
+	C64_MEDIUM_PROGRAM, /* a program waiting to be put in memory by LOAD"",8,1: its bytes, without the load address */
+	C64_MEDIUM_TAPE     /* a TAP in the tape deck, which its deck state plays */
 } c64_medium;
 
 enum
 {
-	C64_MEDIUM_COUNT = 4
+	C64_MEDIUM_COUNT = 5
 };
 
 /* A medium's fingerprint: its length and its bytes' FNV-1a hash; zeros when none is held. */
@@ -224,6 +225,15 @@ typedef struct c64_media_print
 	uint64_t len;
 	uint64_t hash;
 } c64_media_print;
+
+/* The tape deck (tap.h): its tape is the machine's C64_MEDIUM_TAPE. */
+typedef struct c64_tape_deck
+{
+	uint64_t pos;    /* the next pulse's place in the file */
+	int32_t wait;    /* cycles to the pulse before it */
+	uint32_t unread; /* rises with each pulse nothing had read the last of, and falls with the others */
+	bool playing;    /* PLAY is down, which the processor port's bit 4 shows */
+} c64_tape_deck;
 
 /* ---- The VIC-II ------------------------------------------------------------------------------------------------- */
 
@@ -406,6 +416,7 @@ typedef struct c64_machine_state
 	/* The media held: each one's fingerprint (its bytes are the header's), and the pending program's load address. */
 	c64_media_print media[C64_MEDIUM_COUNT];
 	uint16_t program_load;
+	c64_tape_deck deck;
 
 	c64_sid_player sid_player;
 
@@ -541,6 +552,11 @@ void c64_state_sid_write(c64_machine_state* s, uint16_t reg, uint8_t value);
 void c64_state_update_vic_irq(c64_machine_state* s);
 void c64_state_update_irq_line(c64_machine_state* s);
 void c64_state_update_nmi(c64_machine_state* s);
+/* The processor port's pins, as a read of $01 gives them: the latch's bits for outputs, and the pulled-up level for inputs,
+   which PLAY on the tape deck holds down for bit 4. */
+uint8_t c64_state_port_pins(const c64_machine_state* s);
+/* A falling edge on CIA1's FLAG pin, which the tape deck reads onto. */
+void c64_state_cia1_flag(c64_machine_state* s);
 void c64_state_check_raster_compare(c64_machine_state* s);
 
 /* machine_clock.c: the VIC's raster timing and the per-span hardware clock. */

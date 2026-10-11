@@ -29,7 +29,8 @@ current pin does not provide the C API. With that sibling in place, run
 
 The platform-independent core emulates the 6510, VIC-II, both SID models,
 two CIAs and common cartridge hardware. It serves D64, D71 and D81 images
-through the KERNAL's `LOAD`. It does not emulate the IEC bus, disk fastloaders,
+through the KERNAL's `LOAD`, unpacks G64, Zipcode and Lynx files into them, and
+plays TAP tapes to the KERNAL. It does not emulate the IEC bus, disk fastloaders,
 `SAVE`, disk reads through `OPEN`, or cycle-exact timing within an instruction.
 See [the design](docs/design.md) for coverage and API contracts.
 

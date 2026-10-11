@@ -270,9 +270,12 @@ dd_status c64_check_prg(dd_view_u8 program);
 
 /* Starts a file as a user would, told apart as c64_identify tells it: a disk's or a tape's entry by its name as stored -
    or, when no entry has the name, as a pattern, as LOAD takes one; the first program when the name is empty - a program
-   file, a cartridge or a SID tune. It holds file as the call it comes to says: c64_machine_autostart_disk,
+   file, a cartridge or a SID tune. A TAP goes in the tape deck, held until its program is loaded and it is reset or
+   replaced, and is started by LOAD and RUN, which the KERNAL's own tape routines and the tape's take as long over as a
+   C64 did. It holds any other file as the call it comes to says: c64_machine_autostart_disk,
    c64_machine_autostart_prg (a tape's program lies in the tape), c64_machine_load_crt or c64_machine_load_sid.
-   DD_UNSUPPORTED for a file c64_identify does not know, DD_TRUNCATED for an empty one. */
+   DD_UNSUPPORTED for a file c64_identify does not know, one c64_unpack_disk must make a disk of first, and a TAP where
+   the KERNAL is not the stock one, which alone is known to load tapes; DD_TRUNCATED for an empty one. */
 dd_status c64_machine_autostart(c64_machine* m, dd_view_u8 file, dd_view_u8 entry);
 /* As c64_machine_autostart, but ejects any cartridge before starting a disk, tape or program. Ejection only happens
    after validation succeeds. The disk, if any, stays mounted unless replaced. */
@@ -287,7 +290,8 @@ dd_status c64_machine_autostart_disk(c64_machine* m, dd_view_u8 image, dd_view_u
    as c64_machine_autostart_disk does. The machine holds program until it has put it in memory, or a reset drops it. */
 dd_status c64_machine_autostart_prg(c64_machine* m, dd_view_u8 program);
 /* True while an autostart has a program to load or keys to type. A host can run frames as fast as it likes until then:
-   the boot and the load take a moment rather than the seconds a real C64 takes. Typing the screen editor has not taken
+   the boot and the load take a moment rather than the seconds a real C64 takes. True too while a program has a TAP
+   running and reads it, so it can turn true again as one loads its next part. Typing the screen editor has not taken
    within five seconds is dropped. */
 bool c64_machine_autostarting(const c64_machine* m);
 /* Copies PETSCII to type into the KERNAL's keyboard buffer a line at a time, each time the screen editor waits for a key;

@@ -396,6 +396,24 @@ static void test_reset_stops_tune(dd_test* t)
 	c64_test_free(t, m);
 }
 
+/* A tune that banks the ROMs out in its init runs with the port's lines outputs, as the KERNAL leaves them, so its writes
+   to $01 take. */
+static void test_tune_banks(dd_test* t)
+{
+	/* PSID v1, loaded at $1000: init LDA #$35, STA $01, RTS; play RTS. */
+	uint8_t image[120 + 5] = {[0] = 'P',    [1] = 'S',    [2] = 'I',    [3] = 'D',    [5] = 1,     [7] = 118,
+	                          [8] = 0x10,   [10] = 0x10,  [12] = 0x10,  [13] = 4,     [15] = 1,    [17] = 1,
+	                          [118] = 0xA9, [119] = 0x35, [120] = 0x85, [121] = 0x01, [122] = 0x60};
+	c64_machine* m = c64_test_machine(t);
+	if (m == NULL)
+	{
+		return;
+	}
+	DD_EXPECT_OK(t, c64_machine_load_sid(m, dd_view_u8_make(image, sizeof image), 0));
+	DD_EXPECT_EQ_U64(t, 0x2F, m->st.RAM[0]);
+	c64_test_free(t, m);
+}
+
 static void test_sid_header_versions(dd_test* t)
 {
 	uint8_t image[127] = {[0] = 'P',  [1] = 'S',   [2] = 'I', [3] = 'D', [5] = 1,     [7] = 118,
@@ -477,6 +495,7 @@ static const dd_test_case cases[] = {
 	{"tune_playback", test_tune_playback},
 	{"player_front_end", test_player_front_end},
 	{"read_sid_tune", test_read_sid_tune},
+	{"tune_banks", test_tune_banks},
 	{"header_versions", test_sid_header_versions},
 	{"monitor_hooks", test_monitor_hooks},
 	{"select_song_refused", test_select_song_refused},

@@ -36,13 +36,38 @@ typedef enum c64_media_kind
 	C64_MEDIA_TAPE,      /* a T64 tape archive: "C64" and, in its description, "tape" */
 	C64_MEDIA_CARTRIDGE, /* a CRT cartridge: "C64 CARTRIDGE   " */
 	C64_MEDIA_PROGRAM,   /* a P00 ("C64File") or a PRG: a load address and the program */
-	C64_MEDIA_SID        /* a PSID or RSID tune */
+	C64_MEDIA_SID,       /* a PSID or RSID tune */
+	C64_MEDIA_G64,       /* a disk as the bits on its tracks: "GCR-1541"; c64_unpack_disk makes a D64 of it */
+	C64_MEDIA_LYNX,      /* a Lynx archive (.lnx) of files, which c64_unpack_disk puts on a disk */
+	C64_MEDIA_ZIPCODE,   /* one of the four parts of a Zipcode disk ("1!name" to "4!name"), for c64_unpack_disk */
+	C64_MEDIA_TAP        /* a tape as the pulses on it: "C64-TAPE-RAW" */
 } c64_media_kind;
 
-/* Tells a file apart: a P00, a tape and a cartridge by their signatures, in that order, a disk by its size and a SID tune
-   by its signature. Anything else of at most 65,538 bytes - a C64's memory and a load address - is taken for a PRG,
-   which has no signature. Says nothing of whether the file is whole. */
+/* Tells a file apart: a P00, a T64, a cartridge, a TAP and a G64 by their signatures, in that order, a disk by its size, a
+   SID tune by its signature, a Lynx archive by its header and a Zipcode part by reading it whole. Anything else of at most
+   65,538 bytes - a C64's memory and a load address - is taken for a PRG, which has no signature. Says nothing of whether
+   the file is whole. */
 c64_media_kind c64_identify(dd_view_u8 file);
+
+/* The files c64_unpack_disk makes one disk of: a G64 or a Lynx archive alone, or the four parts of a Zipcode disk in any
+   order. */
+typedef struct c64_disk_parts
+{
+	const dd_view_u8* p;
+	size_t len;
+} c64_disk_parts;
+
+/* Makes the disk image that packed parts hold, which every call here and the machine take as a disk, in out, and sets
+   *written to its size. c64_unpacked_disk_size gives the size out must hold: DD_TOO_SMALL, writing nothing, when it does
+   not. After any other failure what out holds is unspecified.
+
+   A G64 becomes a 42-track D64: a sector that cannot be read is zeros, as one a copy protection made unreadable is, and
+   DD_MALFORMED says that not even the directory's first can be. The four parts of a Zipcode disk become a 35-track D64;
+   DD_TRUNCATED when one is missing. A Lynx archive's files go on a D64, or a D81 when they do not fit; a file cut short
+   keeps what there is of it, DD_TRUNCATED when there is none of any, and DD_TOO_LARGE when they fit neither.
+   DD_UNSUPPORTED for anything else. */
+dd_status c64_unpacked_disk_size(c64_disk_parts parts, size_t* size);
+dd_status c64_unpack_disk(c64_disk_parts parts, dd_slice_u8 out, size_t* written);
 
 /* Validates a PRG or P00 and returns the raw PRG (load address followed by data) and, for a P00, its 16-byte
    PETSCII name. Both borrow file; a raw PRG has an empty name. Leaves both outputs unchanged on failure. */

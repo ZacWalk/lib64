@@ -8,6 +8,7 @@
 #include "lib64/listing.h"
 
 #include "c64_base.h"
+#include "tap.h"
 #include "lib64/machine.h"
 #include "lib64/video.h"
 
@@ -245,7 +246,7 @@ static size_t build_row(const listed_file* f, c64_media_kind kind, dd_slice_u8 t
 	{
 		row_push(&b, ' ');
 	}
-	row_push_text(&b, type_name(f->file_type));
+	row_push_text(&b, kind == C64_MEDIA_TAP ? "TAP" : type_name(f->file_type));
 
 	*runs = kind == C64_MEDIA_TAPE || f->file_type == C64_CARTRIDGE_TYPE || (f->file_type & 0x07) == 2;
 	return b.len;
@@ -515,6 +516,27 @@ dd_status c64_list_media(dd_view_u8 file, dd_arena* scratch, dd_pack* pack, cons
 			status = list_one(&f, scratch, kind, name, false, pack, out);
 		}
 	}
+	else if (kind == C64_MEDIA_TAP)
+	{
+		status = c64_check_tap(file);
+		if (status == DD_OK)
+		{
+			/* The file the KERNAL loads first, which loads the rest; a tape whose header is unreadable has no name. */
+			c64_tap_file first;
+			dd_view_u8 name = {NULL, 0};
+			listed_file f;
+			memset(&first, 0, sizeof first);
+			if (c64_tap_first_file(file, &first))
+			{
+				name = dd_view_u8_make(first.name, sizeof first.name);
+			}
+			f.file_type = 0x82;
+			f.padded_name = name.len != 0 ? name : dd_view_u8_make(listing_unnamed, sizeof listing_unnamed);
+			f.name = dd_view_u8_make(NULL, 0);
+			f.blocks = first.end > first.start ? blocks_for((size_t)(first.end - first.start) + 2) : 0;
+			status = list_one(&f, scratch, kind, name, false, pack, out);
+		}
+	}
 	else
 	{
 		status = DD_UNSUPPORTED;
@@ -532,6 +554,7 @@ c64_media_kind c64_listing_kind(const c64_listing* listing)
 	case C64_MEDIA_CARTRIDGE: return C64_MEDIA_CARTRIDGE;
 	case C64_MEDIA_PROGRAM: return C64_MEDIA_PROGRAM;
 	case C64_MEDIA_SID: return C64_MEDIA_SID;
+	case C64_MEDIA_TAP: return C64_MEDIA_TAP;
 	default: return C64_MEDIA_UNKNOWN;
 	}
 }

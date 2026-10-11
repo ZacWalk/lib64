@@ -5,6 +5,7 @@
  */
 
 #include "machine_state.h"
+#include "tap.h"
 
 /* Where the parts of a raster line come, in cycles from its start, where RASTER moves on and is compared for the raster
    interrupt. */
@@ -342,6 +343,10 @@ void c64_state_step_hardware(c64_machine_state* s, int32_t cycles)
 	{
 		c64_state_tick_cia(s, &s->cia1, cycles, false);
 		c64_state_tick_cia(s, &s->cia2, cycles, true);
+		if (s->deck.playing)
+		{
+			c64_tape_step(s, cycles);
+		}
 		const int32_t stolen = c64_state_tick_vic(s, cycles);
 		s->clock_ticks += stolen;
 		cycles = stolen;

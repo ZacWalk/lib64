@@ -12,7 +12,7 @@ generic tools, `-tool:` mode and Python client belong to
 ## Configuration
 
 Register `app8bit64r.exe` (`./bin/app8bit64r` on Linux, `./bin/app8bit64r.app/Contents/MacOS/app8bit64r` on
-macOS) as a stdio MCP server. It uses the bundled ROMs unless you set `LIB64_ROM_DIR` to an
+macOS) as a stdio MCP server. It uses its built-in ROMs unless you set `LIB64_ROM_DIR` to an
 [alternate ROM directory](app.md). Add `write` for stepping, breakpoints/watchpoints, memory writes,
 scripted runs, snapshots, PRG export, joystick and the generic tools that act -
 `act`, `press`, `keys`, `type_text`, `run_command` - and `capture` for screenshots. Optionally append a C64 media or `.asm` path to `args`.
@@ -61,8 +61,8 @@ untouched. Pass `-mcp-ui:visible` to watch the emulated C64 on the desktop.
 
 | Tool | Tier | Purpose |
 |------|------|---------|
-| `c64_open` | `read` (`write` for `export_prg`) | Loads/assembles a file (`.asm`/`.s`/`.a`/`.6502`, `.bas`, `.prg`, `.p00`, `.t64`, `.crt`, `.sid`, `.d64`/`.d71`/`.d81`, or raw `.bin` with `load_address`), inline `source` (`format="asm"\|"basic"`), or `reload=true` (re-reads from disk and rebinds symbolic traps). Supports `entry`, `song`, `sid_model` (`6581`\|`8580`), `symbols_path` (VICE `.lbl`/`.sym`/`.sym.json`), `start` (`run`\|`pause`\|`assemble_only`), and `export_prg` (with optional `basic_stub`) |
-| `c64_list` | `read` | Non-destructively lists a `.d64`/`.d71`/`.d81`/`.t64` directory or `.sid` header (`path`), lists loaded assembly/external symbols (`symbols=true`, `filter`, `kind`), or resolves an address/symbol expression (`resolve`) to address, label and source `file:line` |
+| `c64_open` | `read` (`write` for `export_prg`) | Loads/assembles a file (`.asm`/`.s`/`.a`/`.6502`, `.bas`, `.prg`, `.p00`, `.t64`, `.crt`, `.sid`, `.d64`/`.d71`/`.d81`/`.g64`/`.lnx`, or raw `.bin` with `load_address`), inline `source` (`format="asm"\|"basic"`), or `reload=true` (re-reads from disk and rebinds symbolic traps). Supports `entry`, `song`, `sid_model` (`6581`\|`8580`), `symbols_path` (VICE `.lbl`/`.sym`/`.sym.json`), `start` (`run`\|`pause`\|`assemble_only`), and `export_prg` (with optional `basic_stub`) |
+| `c64_list` | `read` | Non-destructively lists a `.d64`/`.d71`/`.d81`/`.g64`/`.lnx`/`.t64` directory or `.sid` header (`path`), lists loaded assembly/external symbols (`symbols=true`, `filter`, `kind`), or resolves an address/symbol expression (`resolve`) to address, label and source `file:line` |
 | `c64_type` | `read` | Types ASCII text into the KERNAL keyboard buffer as PETSCII (`\n` presses RETURN) and returns the updated screen once taken |
 | `c64_wait` | `read` | Waits until `text` appears or `gone` disappears on the 40×25 text screen, `autostart_done` finishes, or `frames` PAL frames elapse |
 | `c64_joystick` | `write` | Drives joystick `port` (`1` or `2`) with `directions` (array of `up`, `down`, `left`, `right`, `fire`), held for `hold_s` seconds (or held continuously when `hold_s=0`). Each call holds only its own lines: a timed hold lets go of them when it ends, `hold_s=0` replaces the port's continuous lines, and a script's inputs and other holds stay pressed. An empty `directions` releases the port's continuous lines and any a script left pressed. An unknown direction or a port other than 1 or 2 is refused |

@@ -5,6 +5,7 @@
  */
 
 #include "machine_state.h"
+#include "tap.h"
 
 #include "lib64/media.h"
 
@@ -582,6 +583,11 @@ void c64_state_editor_waiting(c64_machine_state* s)
 		return;
 	}
 
+	/* The first line an autostarted tape types is its LOAD: PLAY is pressed as it is entered. */
+	if (c64_medium_held(s, C64_MEDIUM_TAPE) && s->deck.pos == 0)
+	{
+		c64_tape_play(s);
+	}
 	c64_take_typed_line(s);
 	s->typing_deadline = s->clock_ticks + c64_typing_cycles;
 }
@@ -824,6 +830,28 @@ static dd_status c64_autostart_tape(c64_machine* m, dd_view_u8 tape, dd_view_u8 
 	return DD_OK;
 }
 
+/* The KERNAL loads a TAP itself, from the deck; a KERNAL that is not the stock one may have no tape routines. */
+static dd_status c64_autostart_tap(c64_machine* m, dd_view_u8 tap, bool without_cartridge)
+{
+	static const uint8_t text[] = {'L', 'O', 'A', 'D', 13, 'R', 'U', 'N', 13};
+	c64_machine_state* s = c64_state_of(m);
+	const dd_status status = c64_check_tap(tap);
+
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	if (m->kernal_load != C64_STOCK_KERNAL_LOAD)
+	{
+		return DD_UNSUPPORTED;
+	}
+	c64_autostart_reset(m, without_cartridge);
+	c64_media_hold(s, C64_MEDIUM_TAPE, tap);
+	c64_typing_append(s, dd_view_u8_make(text, sizeof text));
+	s->typing_deadline = s->clock_ticks + c64_boot_cycles;
+	return DD_OK;
+}
+
 static dd_status c64_autostart(c64_machine* m, dd_view_u8 file, dd_view_u8 entry, bool without_cartridge)
 {
 	switch (c64_identify(file))
@@ -833,6 +861,10 @@ static dd_status c64_autostart(c64_machine* m, dd_view_u8 file, dd_view_u8 entry
 	case C64_MEDIA_CARTRIDGE: return c64_machine_load_crt(m, file);
 	case C64_MEDIA_PROGRAM: return c64_autostart_prg(m, file, without_cartridge);
 	case C64_MEDIA_SID: return c64_machine_load_sid(m, file, 0);
+	case C64_MEDIA_TAP: return c64_autostart_tap(m, file, without_cartridge);
+	case C64_MEDIA_G64:
+	case C64_MEDIA_LYNX:
+	case C64_MEDIA_ZIPCODE: /* c64_unpack_disk makes a disk of these first */
 	case C64_MEDIA_UNKNOWN: break;
 	}
 	return file.len == 0 ? DD_TRUNCATED : DD_UNSUPPORTED;
@@ -850,7 +882,8 @@ dd_status c64_machine_autostart_basic(c64_machine* m, dd_view_u8 file, dd_view_u
 
 bool c64_machine_autostarting(const c64_machine* m)
 {
-	return c64_state_autostart_pending(&m->st) && m->st.clock_ticks <= m->st.typing_deadline;
+	return (c64_state_autostart_pending(&m->st) && m->st.clock_ticks <= m->st.typing_deadline) ||
+	       c64_tape_loading(&m->st);
 }
 
 /* ---- Cartridges and disks ------------------------------------------------------------------------------------- */

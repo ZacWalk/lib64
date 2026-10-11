@@ -28,8 +28,8 @@ extern "C"
 
 enum
 {
-	/* The largest file a session takes is one byte short of this: 4 MiB. */
-	C64_SESSION_FILE_LIMIT = 4 * 1024 * 1024,
+	/* The largest file a session takes is one byte short of this: 8 MiB, which the longest tapes come near. */
+	C64_SESSION_FILE_LIMIT = 8 * 1024 * 1024,
 	/* The longest path, entry name and sound device's id a config names, in bytes. */
 	C64_SESSION_PATH_MAX = 4096,
 	C64_SESSION_ENTRY_MAX = 16,
@@ -69,6 +69,9 @@ typedef void c64_session_picture_fn(void* ctx);
 typedef struct c64_session_config
 {
 	dd_string path; /* the file to run, UTF-8, at most C64_SESSION_PATH_MAX bytes */
+	/* The file's bytes, for one the host has already - from inside an archive, or a disk c64_unpack_disk made: they are
+	   copied from alloc, and path is not read. Empty: path is. */
+	dd_view_u8 file;
 	/* For a disk or a tape, the PETSCII name of the entry to run as the directory stores it, at most
 	   C64_SESSION_ENTRY_MAX bytes: that entry runs, whatever else its name would match as a pattern. Empty: the first
 	   program. */
@@ -92,7 +95,8 @@ typedef struct c64_session c64_session;
 size_t c64_session_size(const c64_session_config* config);
 /* Makes a session in block, which must be at least c64_session_size bytes, aligned to 8, and the caller's until
    c64_session_end has returned. It reads nothing and starts nothing. DD_INVALID_ARGUMENT for a config the size refuses,
-   one with no allocator or a misaligned block, DD_TOO_SMALL for a short one. */
+   one with no allocator or a misaligned block, DD_TOO_SMALL for a short one, and for a file
+   given DD_TOO_LARGE at C64_SESSION_FILE_LIMIT or more, or DD_NO_MEMORY when the config's allocator refuses it. */
 dd_status c64_session_init(dd_slice_u8 block, const c64_session_config* config, c64_session** out);
 /* Ends a session c64_session_init made: stops its machine, waits for its thread, and gives back the file's bytes and
    the sound device. The block is the caller's again. */
@@ -104,7 +108,8 @@ dd_status c64_session_create(const c64_session_config* config, const dd_allocato
 void c64_session_destroy(c64_session* session, const dd_allocator* alloc);
 
 /* Starts the machine on a thread of its own, named "emulator": it reads the file, starts it as a user would - the boot
-   and the load unpaced and silent, one picture in eight shown - then runs a PAL frame at a time. DD_EXISTS for a
+   and the load unpaced and silent, one picture in eight shown - then runs a PAL frame at a time, and unpaced and
+   silent again while a program reads a tape. DD_EXISTS for a
    session already started or manually booted, and the threads' status where none could be made. */
 dd_status c64_session_start(c64_session* session);
 /* Ends the machine within a frame, without waiting for its thread: c64_session_end waits. Safe to repeat, and from any

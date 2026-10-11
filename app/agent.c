@@ -22,25 +22,26 @@ static dd_string cstr(const char* s)
 
 static const ui_agent_topic topics[] = {
 	{DD_STR("overview"),
-     DD_STR("Controlling and debugging the Commodore 64 in lib64:\n"
-            "- status returns the loaded media, disk/cartridge flags, SID model, loaded symbol count, pause/trap state "
-            "and (in text modes) the 40x25 text screen.\n"
-            "- c64_open loads or assembles .asm/.s/.bas/.prg/.p00/.t64/.crt/.sid/.d64/.d71/.d81/.bin files or inline "
-            "source text; reload=true re-reads and rebinds symbolic breakpoints/watchpoints.\n"
-            "- c64_list inspects .d64/.d71/.d81/.t64 directories, .sid headers, or queries/resolves loaded symbols.\n"
-            "- c64_trap sets symbolic breakpoints, read/write/change watchpoints (with value filters), BRK/JAM traps "
-            "and "
-            "the instruction trace ring buffer.\n"
-            "- c64_step pauses and executes exact PAL frames, CPU instructions, step_over (JSR), step_out (RTS/RTI), "
-            "run to VIC-II raster line, cycles, or until an address/symbol.\n"
-            "- c64_run_script runs up to 30,000 PAL frames synchronously with scheduled joystick/key inputs, "
-            "one-shot/repeating pokes, memory probes and a per-symbol cycle + IRQ + main-loop span profiler.\n"
-            "- c64_debug inspects 6510 registers/flags, banking, IRQ/NMI vectors, full VIC-II + 8 sprites, "
-            "symbol/source-annotated disassembly, stack call sites, trace, raw screen+colour dump and multi-space "
-            "memory peek (cpu/ram/color/vic/cia1/cia2/sid).\n"
-            "- c64_memory pokes bytes into any memory space, edits CPU registers, and snapshots/diffs ranges.\n"
-            "- c64_snapshot saves and restores full in-memory C64 states without disturbing traps.\n"
-            "- c64_type, c64_wait, c64_joystick and c64_sid handle interactive BASIC, waits, joysticks and SID.")},
+     DD_STR(
+		 "Controlling and debugging the Commodore 64 in lib64:\n"
+		 "- status returns the loaded media, disk/cartridge flags, SID model, loaded symbol count, pause/trap state "
+		 "and (in text modes) the 40x25 text screen.\n"
+		 "- c64_open loads or assembles .asm/.s/.bas/.prg/.p00/.t64/.crt/.sid/.d64/.d71/.d81/.g64/.lnx/.bin files or inline "
+		 "source text; reload=true re-reads and rebinds symbolic breakpoints/watchpoints.\n"
+		 "- c64_list inspects .d64/.d71/.d81/.g64/.lnx/.t64 directories, .sid headers, or queries/resolves loaded symbols.\n"
+		 "- c64_trap sets symbolic breakpoints, read/write/change watchpoints (with value filters), BRK/JAM traps "
+		 "and "
+		 "the instruction trace ring buffer.\n"
+		 "- c64_step pauses and executes exact PAL frames, CPU instructions, step_over (JSR), step_out (RTS/RTI), "
+		 "run to VIC-II raster line, cycles, or until an address/symbol.\n"
+		 "- c64_run_script runs up to 30,000 PAL frames synchronously with scheduled joystick/key inputs, "
+		 "one-shot/repeating pokes, memory probes and a per-symbol cycle + IRQ + main-loop span profiler.\n"
+		 "- c64_debug inspects 6510 registers/flags, banking, IRQ/NMI vectors, full VIC-II + 8 sprites, "
+		 "symbol/source-annotated disassembly, stack call sites, trace, raw screen+colour dump and multi-space "
+		 "memory peek (cpu/ram/color/vic/cia1/cia2/sid).\n"
+		 "- c64_memory pokes bytes into any memory space, edits CPU registers, and snapshots/diffs ranges.\n"
+		 "- c64_snapshot saves and restores full in-memory C64 states without disturbing traps.\n"
+		 "- c64_type, c64_wait, c64_joystick and c64_sid handle interactive BASIC, waits, joysticks and SID.")},
 	{DD_STR("assembly"),
      DD_STR("Developing and debugging 6502 assembly games:\n"
             "1. Call c64_open with path='...\\game.asm' (use start='pause' to break at entry, sid_model='8580' when "
@@ -64,7 +65,7 @@ static const ui_agent_tool tools[] = {
      .title = DD_STR("Open, assemble or reload C64 code and media"),
      .description = DD_STR(
 		 "Loads a game or program from a file path (.asm/.s/.a/.6502 assembly, .bas BASIC, .prg/.p00, .t64, .crt, "
-		 ".sid, .d64/.d71/.d81, or raw .bin with load_address), from inline source text (source + "
+		 ".sid, .d64/.d71/.d81/.g64/.lnx, or raw .bin with load_address), from inline source text (source + "
 		 "format='asm'|'basic'), "
 		 "or by reloading the last opened file (reload=true, which automatically rebinds symbolic breakpoints and "
 		 "watchpoints). Supports start='run' (default), 'pause' (break at entry before first instruction), or "
@@ -109,12 +110,13 @@ static const ui_agent_tool tools[] = {
      .run = app8_tool_open},
 	{.name = DD_STR("c64_list"),
      .title = DD_STR("List disk/tape contents, SID header, or loaded symbols"),
-     .description = DD_STR("Non-destructively inspects a .d64/.d71/.d81 disk directory, .t64 tape archive or .sid "
-                           "tune header (pass path), OR queries the active assembly/external symbol table "
-                           "(symbols=true with optional filter/kind, or resolve='<addr_or_symbol>')."),
+     .description = DD_STR(
+		 "Non-destructively inspects a .d64/.d71/.d81/.g64/.lnx disk directory, .t64 tape archive or .sid "
+		 "tune header (pass path), OR queries the active assembly/external symbol table "
+		 "(symbols=true with optional filter/kind, or resolve='<addr_or_symbol>')."),
      .input_schema = DD_STR(
 		 "{\"type\":\"object\",\"properties\":{"
-		 "\"path\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Optional path to a .d64/.d71/.d81/.t64/.sid "
+		 "\"path\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Optional path to a .d64/.d71/.d81/.g64/.lnx/.t64/.sid "
 		 "file to inspect\"},"
 		 "\"symbols\":{\"type\":\"boolean\",\"description\":\"List symbols currently loaded from assembly or an "
 		 "external "
@@ -903,7 +905,7 @@ static const ui_agent_app agent_app = {
 		"6581/8580, dual CIAs, disk device 8, cartridge slot, built-in two-pass 6502 assembler and BASIC V2 "
 		"tokenizer). "
 		"Start with status to read media state and the 40x25 text screen (or screenshot for graphics/sprites). Use "
-		"c64_open to load/assemble .asm/.s/.bas/.prg/.p00/.t64/.crt/.sid/.d64/.d71/.d81/.bin files or inline source "
+		"c64_open to load/assemble .asm/.s/.bas/.prg/.p00/.t64/.crt/.sid/.d64/.d71/.d81/.g64/.lnx/.bin files or inline source "
 		"(with "
 		"start='run'|'pause'|'assemble_only', reload=true to rebind symbolic traps, sid_model='6581'|'8580', "
 		"symbols_path, "

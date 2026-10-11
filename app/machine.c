@@ -66,7 +66,8 @@ const char* app8_media_kind_name(uint32_t kind)
 	switch (kind)
 	{
 	case C64_MEDIA_DISK: return "disk";
-	case C64_MEDIA_TAPE: return "tape";
+	case C64_MEDIA_TAPE:
+	case C64_MEDIA_TAP: return "tape";
 	case C64_MEDIA_CARTRIDGE: return "cartridge";
 	case C64_MEDIA_PROGRAM: return "program";
 	case C64_MEDIA_SID: return "tune";
@@ -296,13 +297,12 @@ static dd_image_slice picture_slice(app8_state* a)
 
 static void stream_sink_init(app8_state* a);
 
-static dd_status read_rom(dd_string folder, const char* subdir, const char* name, dd_slice_u8 out, char* why,
-                          size_t why_cap)
+static dd_status read_rom(dd_string folder, const char* name, dd_slice_u8 out, char* why, size_t why_cap)
 {
 	char path[APP8_PATH];
 	size_t size = 0;
 	dd_status status;
-	const int n = snprintf(path, sizeof path, "%.*s/%s%s", (int)folder.len, (const char*)folder.p, subdir, name);
+	const int n = snprintf(path, sizeof path, "%.*s/%s", (int)folder.len, (const char*)folder.p, name);
 	if (n < 0 || (size_t)n >= sizeof path)
 	{
 		(void)snprintf(why, why_cap, "The ROM path is too long: %s.", name);
@@ -316,34 +316,25 @@ static dd_status read_rom(dd_string folder, const char* subdir, const char* name
 	}
 	if (status != DD_OK)
 	{
-		(void)snprintf(why, why_cap, "Cannot read %s from %s. %s", name,
-		               subdir[0] == 0 ? "LIB64_ROM_DIR" : "the bundled ROM folder", app8_status_text(status));
+		(void)snprintf(why, why_cap, "Cannot read %s from LIB64_ROM_DIR. %s", name, app8_status_text(status));
 	}
 	return status;
 }
 
+/* The ROMs built into the app, or the three files in LIB64_ROM_DIR when it is set. */
 static dd_status load_roms(app8_state* a, char* why, size_t why_cap)
 {
 	uint8_t storage[APP8_PATH];
 	dd_string folder = {0};
-	const char* subdir = "";
 	size_t needed;
 	const dd_status env = sys_env_get(cstr("LIB64_ROM_DIR"), dd_slice_u8_make(storage, sizeof storage), &folder,
 	                                  &needed, NULL);
 	if (env == DD_NOT_FOUND || (env == DD_OK && folder.len == 0))
 	{
-		const dd_status status = sys_folder_path(SYS_FOLDER_EXECUTABLE, dd_slice_u8_make(storage, sizeof storage),
-		                                         &folder, NULL);
-		if (status != DD_OK)
-		{
-			(void)snprintf(why, why_cap, "Cannot locate the bundled ROMs. %s", app8_status_text(status));
-			return status;
-		}
-#if defined(__APPLE__)
-		subdir = "../Resources/roms/";
-#else
-		subdir = "roms/";
-#endif
+		a->roms = (c64_roms){dd_view_u8_make(app8_open_kernal, C64_KERNAL_ROM_SIZE),
+		                     dd_view_u8_make(app8_open_basic, C64_BASIC_ROM_SIZE),
+		                     dd_view_u8_make(app8_open_characters, C64_CHARACTER_ROM_SIZE)};
+		return DD_OK;
 	}
 	else if (env != DD_OK)
 	{
@@ -353,14 +344,14 @@ static dd_status load_roms(app8_state* a, char* why, size_t why_cap)
 	const dd_slice_u8 kernal = dd_slice_u8_make(a->kernal_rom, sizeof a->kernal_rom);
 	const dd_slice_u8 basic = dd_slice_u8_make(a->basic_rom, sizeof a->basic_rom);
 	const dd_slice_u8 characters = dd_slice_u8_make(a->character_rom, sizeof a->character_rom);
-	dd_status status = read_rom(folder, subdir, "kernal.rom", kernal, why, why_cap);
+	dd_status status = read_rom(folder, "kernal.rom", kernal, why, why_cap);
 	if (status == DD_OK)
 	{
-		status = read_rom(folder, subdir, "basic.rom", basic, why, why_cap);
+		status = read_rom(folder, "basic.rom", basic, why, why_cap);
 	}
 	if (status == DD_OK)
 	{
-		status = read_rom(folder, subdir, "char.rom", characters, why, why_cap);
+		status = read_rom(folder, "char.rom", characters, why, why_cap);
 	}
 	if (status == DD_OK)
 	{
@@ -453,6 +444,10 @@ static app8_hold role_of(c64_media_kind kind)
 	case C64_MEDIA_SID: return APP8_HOLD_TUNE;
 	case C64_MEDIA_TAPE:
 	case C64_MEDIA_PROGRAM:
+	case C64_MEDIA_G64:
+	case C64_MEDIA_LYNX:
+	case C64_MEDIA_ZIPCODE:
+	case C64_MEDIA_TAP:
 	case C64_MEDIA_UNKNOWN: return APP8_HOLD_PROGRAM;
 	}
 	return APP8_HOLD_PROGRAM;
@@ -931,6 +926,10 @@ static const char* start_failure(c64_media_kind kind)
 	{
 	case C64_MEDIA_SID: return "Not a valid SID file.";
 	case C64_MEDIA_CARTRIDGE: return "Not a valid CRT file.";
+	case C64_MEDIA_TAP: return "A TAP needs Commodore's own KERNAL to load it.";
+	case C64_MEDIA_G64:
+	case C64_MEDIA_LYNX: return "No disk could be made of this file.";
+	case C64_MEDIA_ZIPCODE: return "This is one of the four files of a Zipcode disk.";
 	case C64_MEDIA_DISK: return "The program on this disk could not be started.";
 	case C64_MEDIA_TAPE: return "The program on this tape could not be started.";
 	case C64_MEDIA_PROGRAM:
@@ -1374,6 +1373,41 @@ static void open_binary(app8_state* a, const app8_open_spec* spec, app8_start st
 	opened(a, sys_path_file_name(spec->path), C64_MEDIA_PROGRAM);
 }
 
+dd_status app8_unpack(app8_bytes* bytes, dd_arena* arena)
+{
+	const dd_view_u8 packed = dd_view_u8_make(bytes->p, bytes->len);
+	const c64_disk_parts parts = {&packed, 1};
+	size_t size = 0;
+	size_t written = 0;
+	uint8_t* disk;
+	dd_status status = c64_unpacked_disk_size(parts, &size);
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	disk = (uint8_t*)(arena != NULL ? dd_arena_alloc(arena, size, 1) : dd_alloc(app8()->alloc, size));
+	if (disk == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	status = c64_unpack_disk(parts, dd_slice_u8_make(disk, size), &written);
+	if (status != DD_OK)
+	{
+		if (arena == NULL)
+		{
+			dd_free(app8()->alloc, disk, size);
+		}
+		return status;
+	}
+	if (arena == NULL)
+	{
+		app8_free_bytes(bytes);
+	}
+	bytes->p = disk;
+	bytes->len = size;
+	return DD_OK;
+}
+
 static void open_media(app8_state* a, const app8_open_spec* spec, app8_start start, bool rebind, app8_outcome* out)
 {
 	app8_bytes bytes;
@@ -1407,6 +1441,17 @@ static void open_media(app8_state* a, const app8_open_spec* spec, app8_start sta
 		return;
 	}
 	kind = c64_identify(dd_view_u8_make(bytes.p, bytes.len));
+	if (kind == C64_MEDIA_G64 || kind == C64_MEDIA_LYNX)
+	{
+		status = app8_unpack(&bytes, NULL);
+		if (status != DD_OK)
+		{
+			failure(out, start_failure(kind), status);
+			app8_free_bytes(&bytes);
+			return;
+		}
+		kind = C64_MEDIA_DISK;
+	}
 	if (kind == C64_MEDIA_UNKNOWN || (kind == C64_MEDIA_PROGRAM && !named_like_program(spec->path)))
 	{
 		(void)snprintf(out->error, sizeof out->error,

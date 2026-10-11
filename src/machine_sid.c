@@ -517,6 +517,7 @@ static dd_status load_tune(c64_machine* m, dd_view_u8 file, uint32_t song, const
 	/* Fresh machine, then load the tune image and the player driver. */
 	model = model_override != NULL ? *model_override : info.chip_8580 ? C64_SID_MOS8580 : C64_SID_MOS6581;
 	c64_state_reset(s);
+	s->RAM[0] = 0x2F; /* as the KERNAL's IOINIT, which the driver runs without, sets the processor port's direction */
 	c64_sid_chip_set_chip_model(&s->sid, model);
 	/* An NTSC tune's frequencies were written for the NTSC clock: run the chip at it, so the pitch is right, and the play
 	   routine at NTSC rates below. */

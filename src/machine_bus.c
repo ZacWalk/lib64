@@ -66,9 +66,9 @@ void c64_state_reset(c64_machine_state* s)
 	memset(s->RAM, 0, C64_RAM_SIZE);
 	memset(s->color_ram, 0, sizeof(s->color_ram));
 
-	/* Processor port: 0x2F direction, 0x07 data => BASIC + KERNAL + I/O all visible at power-on, exactly as the C64
-	   comes up before the kernal runs. */
-	s->RAM[0x0000] = 0x2F;
+	/* Processor port: a reset makes every line an input, so all three bank lines float high and BASIC, KERNAL and I/O are
+	   visible until the KERNAL's IOINIT sets the direction. A cartridge runs before IOINIT, and may write $01 first. */
+	s->RAM[0x0000] = 0x00;
 	s->RAM[0x0001] = 0x07;
 
 	memset(s->read_map, 0, sizeof(s->read_map));
@@ -92,9 +92,11 @@ void c64_state_reset(c64_machine_state* s)
 	s->sid.audio_cycle = 0;
 	memset(s->sid_regs, 0, sizeof(s->sid_regs));
 	s->sid_player = c64_sid_player_initial(); /* any reset leaves the tune front end */
-	/* A reset lets go of the tune, the program and the typing; the disk and the cartridge stay. */
+	/* A reset lets go of the tune, the program, the tape and the typing; the disk and the cartridge stay. */
 	c64_media_drop(s, C64_MEDIUM_TUNE);
 	c64_media_drop(s, C64_MEDIUM_PROGRAM);
+	c64_media_drop(s, C64_MEDIUM_TAPE);
+	memset(&s->deck, 0, sizeof s->deck);
 	s->program_load = 0;
 	s->typing_len = 0;
 	s->typing_deadline = 0;
@@ -211,6 +213,13 @@ void c64_state_update_memory_map(c64_machine_state* s)
 	}
 }
 
+uint8_t c64_state_port_pins(const c64_machine_state* s)
+{
+	const uint8_t ddr = s->RAM[0];
+	const uint8_t pulled = s->deck.playing ? 0x07 : 0x17;
+	return (uint8_t)((s->RAM[1] & ddr) | (pulled & ~ddr));
+}
+
 uint8_t c64_state_ram_read_fetch(c64_machine_state* s, uint16_t address)
 {
 	if (s->raw_ram)
@@ -224,10 +233,7 @@ uint8_t c64_state_ram_read_fetch(c64_machine_state* s, uint16_t address)
 	{
 		if (address == 1)
 		{
-			/* Reading the processor port returns latch bits for outputs and the (pulled-up) pin level 0x17 for
-			   inputs. */
-			const uint8_t ddr = s->RAM[0];
-			return (uint8_t)((s->RAM[1] & ddr) | (0x17 & ~ddr));
+			return c64_state_port_pins(s);
 		}
 		return s->RAM[address];
 	}
@@ -914,6 +920,11 @@ static void c64_cia_raise(c64_machine_state* s, c64_cia* c, uint8_t flag, bool e
 			c64_state_update_irq_line(s);
 		}
 	}
+}
+
+void c64_state_cia1_flag(c64_machine_state* s)
+{
+	c64_cia_raise(s, &s->cia1, 0x10, (s->cia1.icr_mask & 0x10) != 0, false);
 }
 
 void c64_state_tick_cia(c64_machine_state* s, c64_cia* c, int32_t cycles, bool is_cia2)

@@ -62,7 +62,8 @@ Run from the repository root: `.\dd.ps1 <command>` in PowerShell on Windows, `./
 - **Timing**: the machine is a PAL C64; the CPU runs whole instructions and the VIC-II draws each line from its
   registers at cycle 35 ([design.md](docs/design.md#timing-and-accuracy)). A change to either reaches every raster
   effect.
-- **The MSVC runtime is the consumer's**: never set `CMAKE_MSVC_RUNTIME_LIBRARY`.
+- **The MSVC runtime is the consumer's**: never set `CMAKE_MSVC_RUNTIME_LIBRARY` in `CMakeLists.txt`. The `release`
+  preset links it statically, so app8bit ships as one executable.
 - **Consumers**: after a library change, build and test diffractor and imagewalker 3.0 too
   ([workspace.md](../dd/docs/workspace.md#what-depends-on-what)).
 

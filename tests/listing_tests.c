@@ -384,7 +384,8 @@ static void test_file_types(dd_test* t)
 {
 	static const char* const rows[] = {"1   \"A               \" DEL", "1   \"B               \" SEQ",
 	                                   "1   \"C               \" PRG", "1   \"D               \" USR",
-	                                   "1   \"E               \" REL", "1   \"F               \" "};
+	                                   "1   \"E               \" REL", "1   \"F               \" ",
+	                                   "1   \"G               \" "};
 	c64_test_bytes image = c64_test_bytes_alloc(t, D64_SIZE);
 	const c64_listing* l;
 	if (image.p == NULL)
@@ -397,11 +398,12 @@ static void test_file_types(dd_test* t)
 	put_entry(image, D64_DIRECTORY, 3, 0x83, "D", 1);
 	put_entry(image, D64_DIRECTORY, 4, 0x84, "E", 1);
 	put_entry(image, D64_DIRECTORY, 5, 0xC2, "F", 1); /* a locked PRG, which has no name here */
+	put_entry(image, D64_DIRECTORY, 6, 0x98, "G", 1); /* a damaged type, which nothing runs */
 	l = list(t, c64_test_bytes_view(image));
-	(void)dd_test_expect(t, texts_are(t, l, (row_texts){rows, 6}) && l->columns == 26,
+	(void)dd_test_expect(t, texts_are(t, l, (row_texts){rows, 7}) && l->columns == 26,
 	                     "listing: each file type as the C64 names it", __FILE__, __LINE__);
-	(void)dd_test_expect(t, row_count(l) == 6 && row_of(l, 5)->runs != 0, "listing: a locked program still runs",
-	                     __FILE__, __LINE__);
+	(void)dd_test_expect(t, row_count(l) == 7 && row_of(l, 5)->runs != 0 && row_of(l, 6)->runs == 0,
+	                     "listing: a locked program still runs, a damaged type does not", __FILE__, __LINE__);
 	unlist(t, l);
 	c64_test_bytes_free(t, &image);
 }

@@ -6,6 +6,7 @@
  */
 
 #include "machine_state.h"
+#include "tap.h"
 
 #include "cpu.h"
 
@@ -18,7 +19,7 @@ enum
 {
 	CYCLES_PER_RASTER_LINE = 63,
 	RASTER_LINES_PER_FRAME = 312,
-	SNAPSHOT_VERSION = 3,
+	SNAPSHOT_VERSION = 4,
 	/* magic, version, trace_capacity, profiler, the state prefix's length */
 	SNAPSHOT_HEADER_BYTES = 4 + 4 + 4 + 1 + 4,
 	/* A profile table: a 64-bit counter for each PC. */
@@ -917,6 +918,7 @@ static const size_t state_bools[] = {
 	offsetof(c64_machine_state, ext_irq),
 	offsetof(c64_machine_state, audio_enabled),
 	offsetof(c64_machine_state, cart) + offsetof(c64_cartridge, enabled),
+	offsetof(c64_machine_state, deck) + offsetof(c64_tape_deck, playing),
 	offsetof(c64_machine_state, sid_player) + offsetof(c64_sid_player, active),
 	offsetof(c64_machine_state, sid_player) + offsetof(c64_sid_player, chip_8580),
 	offsetof(c64_machine_state, sid_player) + offsetof(c64_sid_player, timed_by_cia),
@@ -938,6 +940,7 @@ static dd_status check_state(const c64_machine_state* now, dd_view_u8 state)
 	c64_media_print media[C64_MEDIUM_COUNT];
 	c64_cartridge cart;
 	c64_sid_player player;
+	c64_tape_deck deck;
 	uint16_t program_load;
 	uint32_t typing_len;
 	uint8_t entry_len;
@@ -950,6 +953,7 @@ static dd_status check_state(const c64_machine_state* now, dd_view_u8 state)
 	memset(media, 0, sizeof media);
 	memset(&cart, 0, sizeof cart);
 	memset(&player, 0, sizeof player);
+	memset(&deck, 0, sizeof deck);
 	c64_take_field(dd_slice_of(media, sizeof media), state, offsetof(c64_machine_state, media));
 	if (memcmp(media, now->media, sizeof media) != 0)
 	{
@@ -963,9 +967,10 @@ static dd_status check_state(const c64_machine_state* now, dd_view_u8 state)
 	{
 		return DD_MALFORMED;
 	}
-	/* Their bools known good, the cartridge and the player are taken whole. */
+	/* Their bools known good, the cartridge, the player and the deck are taken whole. */
 	c64_take_field(dd_slice_of(&cart, sizeof cart), state, offsetof(c64_machine_state, cart));
 	c64_take_field(dd_slice_of(&player, sizeof player), state, offsetof(c64_machine_state, sid_player));
+	c64_take_field(dd_slice_of(&deck, sizeof deck), state, offsetof(c64_machine_state, deck));
 	program_load = c64_field_u16(state, offsetof(c64_machine_state, program_load));
 	typing_len = c64_field_u32(state, offsetof(c64_machine_state, typing_len));
 	entry_len = c64_field_u8(state, offsetof(c64_machine_state, autostart_entry_len));
@@ -981,7 +986,7 @@ static dd_status check_state(const c64_machine_state* now, dd_view_u8 state)
 	}
 	if (media[C64_MEDIUM_PROGRAM].len > (uint64_t)C64_RAM_SIZE - (uint64_t)program_load ||
 	    typing_len > (uint32_t)C64_TYPING_CAPACITY || entry_len > sizeof now->autostart_entry ||
-	    !c64_cart_fits(&cart, media[C64_MEDIUM_CART].len) ||
+	    !c64_cart_fits(&cart, media[C64_MEDIUM_CART].len) || !c64_tape_fits(&deck, media[C64_MEDIUM_TAPE].len) ||
 	    (uint32_t)player.screen_base + 1000u > (uint32_t)C64_RAM_SIZE || player.songs > 256 ||
 	    player.song > player.songs || player.title[32] != 0 || player.author[32] != 0 || player.released[32] != 0 ||
 	    player.clock_hz == 0)

@@ -570,20 +570,39 @@ static void list_file(ui_agent_result* r, dd_string path)
 	app8_bytes bytes;
 	char why[APP8_ERROR];
 	dd_view_u8 view;
+	c64_media_kind kind;
 	if (!app8_read_file(path, &a->scratch, &bytes, why, sizeof why))
 	{
 		fail(r, why);
 		return;
 	}
 	view = dd_view_u8_make(bytes.p, bytes.len);
-	switch (c64_identify(view))
+	kind = c64_identify(view);
+	if (kind == C64_MEDIA_G64 || kind == C64_MEDIA_LYNX)
+	{
+		const dd_status status = app8_unpack(&bytes, &a->scratch);
+		if (status != DD_OK)
+		{
+			(void)snprintf(why, sizeof why, "No disk could be made of this file. %s", app8_status_text(status));
+			fail(r, why);
+			dd_arena_restore(&a->scratch, mark);
+			return;
+		}
+		view = dd_view_u8_make(bytes.p, bytes.len);
+		kind = C64_MEDIA_DISK;
+	}
+	switch (kind)
 	{
 	case C64_MEDIA_DISK: list_disk(r, view); break;
 	case C64_MEDIA_TAPE: list_tape(r, view); break;
 	case C64_MEDIA_SID: list_tune(r, view); break;
 	case C64_MEDIA_UNKNOWN:
 	case C64_MEDIA_PROGRAM:
-	case C64_MEDIA_CARTRIDGE: fail(r, "path must be a .d64, .d71, .d81, .t64 or .sid file."); break;
+	case C64_MEDIA_G64:
+	case C64_MEDIA_LYNX:
+	case C64_MEDIA_ZIPCODE:
+	case C64_MEDIA_TAP:
+	case C64_MEDIA_CARTRIDGE: fail(r, "path must be a .d64, .d71, .d81, .g64, .lnx, .t64 or .sid file."); break;
 	}
 	dd_arena_restore(&a->scratch, mark);
 }

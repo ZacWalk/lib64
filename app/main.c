@@ -303,14 +303,14 @@ void app8_update_commands(void)
 static void open_dialog(void)
 {
 	static const pf_file_filter filters[] = {
-		{DD_STR("C64 Files"), DD_STR("*.asm;*.s;*.bas;*.prg;*.p00;*.t64;*.crt;*.sid;*.d64;*.d71;*.d81")},
+		{DD_STR("C64 Files"), DD_STR("*.asm;*.s;*.bas;*.prg;*.p00;*.t64;*.crt;*.sid;*.d64;*.d71;*.d81;*.g64;*.lnx")},
 		{DD_STR("Assembly Sources"), DD_STR("*.asm;*.s;*.a;*.6502")},
 		{DD_STR("BASIC Sources"), DD_STR("*.bas")},
 		{DD_STR("Programs"), DD_STR("*.prg;*.p00")},
 		{DD_STR("Tapes"), DD_STR("*.t64")},
 		{DD_STR("Cartridges"), DD_STR("*.crt")},
 		{DD_STR("SID Tunes"), DD_STR("*.sid;*.psid")},
-		{DD_STR("Disk Images"), DD_STR("*.d64;*.d71;*.d81")},
+		{DD_STR("Disk Images"), DD_STR("*.d64;*.d71;*.d81;*.g64;*.lnx")},
 		{DD_STR("All Files"), DD_STR("*.*")},
 	};
 	pf_file_dialog dialog;
@@ -360,7 +360,7 @@ static const char keyboard_help[] = "Emulated C64 keys\n\n"
 
 static const char about_text[] =
 	"lib64\n\nA Commodore 64 emulator.\n\n"
-	"Open or drop a .ASM, .BAS, .PRG, .P00, .T64, .CRT, .SID, .D64, .D71 or .D81 file, or pass one on the command "
+	"Open or drop a .ASM, .BAS, .PRG, .P00, .T64, .CRT, .SID, .D64, .D71, .D81, .G64 or .LNX file, or pass one on the command "
 	"line.\n"
 	"A .SID tune opens in a player screen: 1-9 select a sub-tune and X stops playback.\n"
 	"Use the Input menu to point the arrow keys at the C64 cursor keys or at joystick port 1 or 2.";

@@ -564,6 +564,11 @@ typedef struct app8_wait
 
 /* ---- The state --------------------------------------------------------------------------------------------------- */
 
+/* The open-source ROMs built into the app (cmake/open_roms.c.in), each of the size its machine wants. */
+extern const uint8_t app8_open_kernal[];
+extern const uint8_t app8_open_basic[];
+extern const uint8_t app8_open_characters[];
+
 typedef struct app8_state
 {
 	const dd_allocator* alloc;
@@ -577,7 +582,7 @@ typedef struct app8_state
 	char start_path[APP8_PATH];
 
 	/* The machine, shared with the emulator's thread under machine_lock. */
-	uint8_t kernal_rom[C64_KERNAL_ROM_SIZE];
+	uint8_t kernal_rom[C64_KERNAL_ROM_SIZE]; /* these three only when LIB64_ROM_DIR replaces the built-in ROMs */
 	uint8_t basic_rom[C64_BASIC_ROM_SIZE];
 	uint8_t character_rom[C64_CHARACTER_ROM_SIZE];
 	c64_roms roms;
@@ -830,6 +835,9 @@ const char* app8_status_text(dd_status status);
    the words of why in why. */
 bool app8_read_file(dd_string path, dd_arena* arena, app8_bytes* out, char* why, size_t why_cap);
 void app8_free_bytes(app8_bytes* b);
+/* Puts the disk a G64 or a Lynx archive holds in place of its bytes, from the arena, or the app's allocator for NULL, as
+   app8_read_file read them. A failure leaves them as they were. */
+dd_status app8_unpack(app8_bytes* bytes, dd_arena* arena);
 bool app8_write_file(dd_string path, dd_view_u8 data, char* why, size_t why_cap);
 /* The C64's text screen, a line for each row with what ends them blank left off; empty while the VIC shows a bitmap.
    Written into storage. Under machine_lock. */

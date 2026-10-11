@@ -6,6 +6,7 @@
 
 #include "lib64/media.h"
 
+#include "disk.h"
 #include "machine_state.h"
 
 #include <stdbool.h>
@@ -18,8 +19,6 @@ enum
 	/* Track and sector pairs index the visited flags with a stride of 256: sector bytes read from an image are
 	   unconstrained, and a smaller stride lets distinct pairs alias in the cycle detectors. */
 	C64_VISIT_STRIDE = 256,
-	C64_MAX_TRACKS = 80,
-	C64_DIR_TRACK_D81 = 40,
 	/* A flag a track and sector, as bits: room for a 1581's 80 tracks. */
 	C64_VISIT_BYTES = (C64_MAX_TRACKS + 1) * C64_VISIT_STRIDE / 8,
 	/* A T64 begins with a 64-byte header - a 32-byte description starting "C64", the version, the directory's capacity
@@ -35,15 +34,6 @@ _Static_assert(sizeof(c64_disk_directory) == 64, "a disk directory header is 64 
 _Static_assert(sizeof(c64_tape_entry) == 48, "a tape entry record is 48 bytes");
 _Static_assert(sizeof(c64_tape_directory) == 56, "a tape directory header is 56 bytes");
 
-typedef struct disk_geometry
-{
-	bool known;
-	c64_disk_format format;
-	uint32_t tracks;
-	size_t data_size;
-	uint16_t sectors_before[C64_MAX_TRACKS + 1]; /* sectors preceding each track, so an offset is a table lookup */
-} disk_geometry;
-
 typedef struct disk_start
 {
 	uint32_t header_track;
@@ -53,12 +43,12 @@ typedef struct disk_start
 
 typedef struct disk_walk
 {
-	const disk_geometry* g;
+	const c64_disk_geometry* g;
 	dd_view_u8 image;
 	uint8_t* visited; /* C64_VISIT_BYTES of flags, a bit for each track and sector, cleared by each walk */
 } disk_walk;
 
-static size_t disk_visit_limit(const disk_geometry* g)
+static size_t disk_visit_limit(const c64_disk_geometry* g)
 {
 	return ((size_t)g->tracks + 1) * (size_t)C64_VISIT_STRIDE;
 }
@@ -77,7 +67,7 @@ static bool disk_visit(const disk_walk* w, size_t index)
 	return seen;
 }
 
-static uint32_t sectors_on_track(const disk_geometry* g, uint32_t track)
+uint32_t c64_sectors_on_track(const c64_disk_geometry* g, uint32_t track)
 {
 	if (track < 1 || track > g->tracks)
 	{
@@ -102,8 +92,7 @@ static uint32_t sectors_on_track(const disk_geometry* g, uint32_t track)
 	return track <= 30 ? 18 : 17;
 }
 
-/* The format from the size alone, so only an exactly sized image is read. */
-static bool detect_geometry(size_t size, disk_geometry* g)
+bool c64_detect_geometry(size_t size, c64_disk_geometry* g)
 {
 	static const struct
 	{
@@ -151,14 +140,14 @@ static bool detect_geometry(size_t size, disk_geometry* g)
 	for (uint32_t track = 1; track <= g->tracks; ++track)
 	{
 		g->sectors_before[track] = (uint16_t)preceding;
-		preceding += sectors_on_track(g, track);
+		preceding += c64_sectors_on_track(g, track);
 	}
 	return true;
 }
 
-static bool sector_offset(const disk_geometry* g, uint32_t track, uint32_t sector, size_t* result)
+bool c64_sector_offset(const c64_disk_geometry* g, uint32_t track, uint32_t sector, size_t* result)
 {
-	const uint32_t count = sectors_on_track(g, track);
+	const uint32_t count = c64_sectors_on_track(g, track);
 	if (sector >= count)
 	{
 		return false;
@@ -169,7 +158,7 @@ static bool sector_offset(const disk_geometry* g, uint32_t track, uint32_t secto
 
 /* Where the header the C64 lists above the directory sits - the disk's name, its ID and its BAM - and where the directory
    itself starts. A drive goes to that first sector whatever the header's link says. */
-static disk_start directory_of(const disk_geometry* g)
+static disk_start directory_of(const c64_disk_geometry* g)
 {
 	disk_start s;
 	if (g->format == C64_DISK_D81)
@@ -180,8 +169,8 @@ static disk_start directory_of(const disk_geometry* g)
 	}
 	else
 	{
-		s.header_track = 18;
-		s.first_track = 18;
+		s.header_track = C64_DIR_TRACK_D64;
+		s.first_track = C64_DIR_TRACK_D64;
 		s.first_sector = 1;
 	}
 	return s;
@@ -204,7 +193,7 @@ static void walk_directory(const disk_walk* w, disk_entry_fn* visit, void* ctx)
 	{
 		const size_t index = disk_visit_index(track, sector);
 		size_t offset = 0;
-		if (index >= limit || disk_visit(w, index) || !sector_offset(w->g, track, sector, &offset))
+		if (index >= limit || disk_visit(w, index) || !c64_sector_offset(w->g, track, sector, &offset))
 		{
 			break;
 		}
@@ -308,7 +297,7 @@ static bool has_prefix(dd_view_u8 file, dd_string prefix)
 
 c64_media_kind c64_identify(dd_view_u8 file)
 {
-	disk_geometry g;
+	c64_disk_geometry g;
 	if (file.len == 0)
 	{
 		return C64_MEDIA_UNKNOWN;
@@ -327,13 +316,30 @@ c64_media_kind c64_identify(dd_view_u8 file)
 	{
 		return C64_MEDIA_CARTRIDGE;
 	}
-	if (detect_geometry(file.len, &g))
+	if (has_prefix(file, dd_string_cstr("C64-TAPE-RAW")))
+	{
+		return C64_MEDIA_TAP;
+	}
+	if (c64_is_g64(file))
+	{
+		return C64_MEDIA_G64;
+	}
+	if (c64_detect_geometry(file.len, &g))
 	{
 		return C64_MEDIA_DISK;
 	}
 	if (has_prefix(file, dd_string_cstr("PSID")) || has_prefix(file, dd_string_cstr("RSID")))
 	{
 		return C64_MEDIA_SID;
+	}
+	/* Either of these could be taken for a PRG: a Lynx archive is one, whose program says to use Lynx. */
+	if (c64_is_lynx(file))
+	{
+		return C64_MEDIA_LYNX;
+	}
+	if (c64_is_zipcode_part(file))
+	{
+		return C64_MEDIA_ZIPCODE;
 	}
 	/* A PRG cannot be larger than a C64's memory and its load address. */
 	return file.len <= 65538 ? C64_MEDIA_PROGRAM : C64_MEDIA_UNKNOWN;
@@ -369,7 +375,7 @@ c64_disk_entry_list c64_disk_directory_entries(const c64_disk_directory* directo
 
 /* ---- Disk directories ----------------------------------------------------------------------------------------- */
 
-static uint16_t disk_free_blocks(const disk_geometry* g, dd_view_u8 image, size_t header_offset)
+static uint16_t disk_free_blocks(const c64_disk_geometry* g, dd_view_u8 image, size_t header_offset)
 {
 	uint32_t free_blocks = 0;
 
@@ -379,7 +385,7 @@ static uint16_t disk_free_blocks(const disk_geometry* g, dd_view_u8 image, size_
 		for (uint32_t half = 0; half < 2; ++half)
 		{
 			size_t bam = 0;
-			if (!sector_offset(g, C64_DIR_TRACK_D81, half + 1, &bam))
+			if (!c64_sector_offset(g, C64_DIR_TRACK_D81, half + 1, &bam))
 			{
 				continue;
 			}
@@ -514,7 +520,7 @@ static void disk_directory_layout(dd_packer* p, const void* draft)
 dd_status c64_read_disk_directory(dd_view_u8 image, dd_pack* pack, const c64_disk_directory** out)
 {
 	uint8_t visited[C64_VISIT_BYTES];
-	disk_geometry g;
+	c64_disk_geometry g;
 	disk_dir_draft d;
 	disk_start start;
 	size_t header_offset = 0;
@@ -525,12 +531,12 @@ dd_status c64_read_disk_directory(dd_view_u8 image, dd_pack* pack, const c64_dis
 	{
 		return DD_TRUNCATED;
 	}
-	if (!detect_geometry(image.len, &g))
+	if (!c64_detect_geometry(image.len, &g))
 	{
 		return DD_UNSUPPORTED;
 	}
 	start = directory_of(&g);
-	if (!sector_offset(&g, start.header_track, 0, &header_offset))
+	if (!c64_sector_offset(&g, start.header_track, 0, &header_offset))
 	{
 		return DD_MALFORMED;
 	}
@@ -614,7 +620,7 @@ static dd_view_u8 disk_choose(const disk_walk* w, dd_view_u8 name, c64_name_matc
    all - and their number. */
 static size_t disk_chain_bytes(const disk_walk* w, uint32_t track, uint32_t sector, dd_slice_u8 out)
 {
-	const disk_geometry* g = w->g;
+	const c64_disk_geometry* g = w->g;
 	const size_t limit = disk_visit_limit(g);
 	size_t n = 0;
 
@@ -627,7 +633,7 @@ static size_t disk_chain_bytes(const disk_walk* w, uint32_t track, uint32_t sect
 		uint32_t next_sector;
 		size_t last;
 
-		if (index >= limit || disk_visit(w, index) || !sector_offset(g, track, sector, &offset))
+		if (index >= limit || disk_visit(w, index) || !c64_sector_offset(g, track, sector, &offset))
 		{
 			break;
 		}
@@ -660,7 +666,7 @@ static dd_status disk_file(dd_view_u8 image, dd_view_u8 name, c64_name_match mat
                            size_t* size)
 {
 	uint8_t visited[C64_VISIT_BYTES];
-	disk_geometry g;
+	c64_disk_geometry g;
 	disk_walk w;
 	dd_view_u8 entry;
 	size_t n;
@@ -669,7 +675,7 @@ static dd_status disk_file(dd_view_u8 image, dd_view_u8 name, c64_name_match mat
 	{
 		return DD_TRUNCATED;
 	}
-	if (!detect_geometry(image.len, &g))
+	if (!c64_detect_geometry(image.len, &g))
 	{
 		return DD_UNSUPPORTED;
 	}

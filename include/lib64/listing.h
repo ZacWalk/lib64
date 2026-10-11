@@ -36,12 +36,14 @@ typedef struct c64_listing_row
 	/* The row as the C64 draws it: a screen code for each character. */
 	dd_ref screen_codes;
 	/* The file's name as the image stores it, what autostart takes to start exactly this file: its PETSCII bytes up to the
-	   first $A0 or NUL, and for a tape without the spaces it is padded with; empty for a PRG, which has no name. */
+	   first $A0 or NUL, and for a tape without the spaces it is padded with; empty for a PRG, which has no name,
+	   and a TAP, which starts whole. */
 	dd_ref name;
-	/* The directory's type byte for a disk, tape or P00 ($82 a program, $80 a DEL entry), and $99 for a cartridge. */
+	/* The directory's type byte for a disk, tape or P00 ($82 a program, $80 a DEL entry), $99 for a cartridge and
+	   $98 for a TAP. */
 	uint8_t file_type;
-	/* 1 when autostart starts what the row names: a program on a disk, any file on a tape, the cartridge or the program
-	   file. */
+	/* 1 when autostart starts what the row names: a program on a disk, any file on a T64, the cartridge, the TAP or the
+	   program file. */
 	uint8_t runs;
 	uint8_t pad[2]; /* zero */
 } c64_listing_row;
@@ -76,11 +78,12 @@ dd_view_u8 c64_listing_row_name(const c64_listing* listing, const c64_listing_ro
 uint32_t c64_listing_width(const c64_listing* listing);
 uint32_t c64_listing_height(const c64_listing* listing);
 
-/* Lists a disk's directory, a tape's, a cartridge as one row by its name, or a P00 or PRG as one program, told apart as
-   c64_identify tells them, into pack, and the result to *out. scratch holds the call's drafts, and is restored before it
-   returns. DD_UNSUPPORTED for a SID tune or anything c64_identify does not know, DD_TRUNCATED for nothing at all and for
-   a P00, a cartridge or a tape cut short of its header, DD_NO_MEMORY when scratch refuses. A disk or tape whose directory holds
-   nothing lists no rows. */
+/* Lists a disk's directory, a tape's, a cartridge as one row by its name, a TAP as one by the first
+   file the KERNAL finds on it, or a P00 or PRG as one program, told apart as c64_identify tells them, into pack, and the
+   result to *out. scratch holds the call's drafts, and is restored before it returns. DD_UNSUPPORTED for a SID tune,
+   anything c64_identify does not know, and what c64_unpack_disk must make a disk of first; DD_TRUNCATED for nothing at
+   all and for a P00, a cartridge or a tape cut short of its header, DD_NO_MEMORY when scratch refuses. A disk or tape
+   whose directory holds nothing lists no rows. */
 dd_status c64_list_media(dd_view_u8 file, dd_arena* scratch, dd_pack* pack, const c64_listing** out);
 
 /* Draws a listing as the C64 shows it: each character an 8x8 glyph of the upper-case and graphics set of characters, the

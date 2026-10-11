@@ -205,6 +205,7 @@ extern const dd_test_suite c64_asm_suite;
 extern const dd_test_suite c64_listing_suite;
 extern const dd_test_suite c64_machine_suite;
 extern const dd_test_suite c64_media_suite;
+extern const dd_test_suite c64_formats_suite;
 extern const dd_test_suite c64_debug_suite;
 extern const dd_test_suite c64_sid_render_suite;
 

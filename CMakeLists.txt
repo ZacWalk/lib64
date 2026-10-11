@@ -128,12 +128,15 @@ add_library(lib64 STATIC
     src/cpu.h
     src/debug.c
     src/disk.c
+    src/disk.h
+    src/disk_image.c
     src/keyboard.c
     src/listing.c
     src/machine.c
     src/machine_bus.c
     src/machine_clock.c
     src/machine_media.c
+    src/tap.c
     src/machine_sid.c
     src/machine_state.h
     src/opcodes.c
@@ -250,28 +253,21 @@ if((PROJECT_IS_TOP_LEVEL OR DD_WORKSPACE_BUILD) AND LIB64_APPS)
     FetchContent_MakeAvailable(lib64_open_roms lib64_pascual_basic)
     set(open_roms "${lib64_open_roms_SOURCE_DIR}")
     set(pascual_basic "${lib64_pascual_basic_SOURCE_DIR}")
-    if(APPLE)
-        set(app8bit_rom_dir "${PROJECT_BINARY_DIR}/roms")
-    else()
-        set(app8bit_rom_dir "${_lib64_output_dir}/roms")
-    endif()
-    foreach(rom IN ITEMS kernal basic char)
-        if(rom STREQUAL "char")
+    # Built into the app as bytes, so it runs from its executable alone. Lines of 16 keep within MSVC's line length.
+    foreach(rom IN ITEMS kernal basic character)
+        if(rom STREQUAL "character")
             set(image "${open_roms}/bin/chargen_openroms.rom")
         else()
             set(image "${pascual_basic}/bin/${rom}_c64.bin")
         endif()
-        set(output "${app8bit_rom_dir}/${rom}.rom")
-        configure_file("${image}" "${output}" COPYONLY)
-        if(NOT APPLE)
-            install(FILES "${image}" DESTINATION bin/roms RENAME "${rom}.rom")
-        endif()
-        list(APPEND app8bit_roms "${output}")
+        file(READ "${image}" bytes HEX)
+        string(REPEAT "[0-9a-f]" 32 line)
+        string(REGEX REPLACE "(${line})" "\\1\n" bytes "${bytes}")
+        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," app8bit_${rom}_bytes "${bytes}")
     endforeach()
-    if(APPLE)
-        set_source_files_properties(${app8bit_roms} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/roms")
-        target_sources(app8bit PRIVATE ${app8bit_roms})
-    endif()
+    configure_file(cmake/open_roms.c.in "${PROJECT_BINARY_DIR}/generated/open_roms.c" @ONLY)
+    target_sources(app8bit PRIVATE "${PROJECT_BINARY_DIR}/generated/open_roms.c")
+    target_include_directories(app8bit PRIVATE app)
     install(TARGETS app8bit RUNTIME DESTINATION bin BUNDLE DESTINATION .)
     install(FILES LICENSE docs/app.md docs/open-roms.md DESTINATION share/lib64)
     install(DIRECTORY "${open_roms}/" DESTINATION share/lib64/open-roms-source
@@ -295,6 +291,7 @@ if(LIB64_TESTS)
         tests/cpu_tests.c
         tests/dd_test.h
         tests/debug_tests.c
+        tests/formats_tests.c
         tests/lib64_tests_main.c
         tests/listing_tests.c
         tests/machine_tests.c
@@ -313,7 +310,7 @@ if(LIB64_TESTS)
         set_target_properties(lib64_tests PROPERTIES OUTPUT_NAME lib64_tests32)
     endif()
 
-    set(lib64_suites cpu vic cia sid_audio sid asm listing machine media debug sid_render)
+    set(lib64_suites cpu vic cia sid_audio sid asm listing machine media formats debug sid_render)
     foreach(suite IN LISTS lib64_suites)
         add_test(NAME lib64-${suite}
             COMMAND lib64_tests --data "${PROJECT_SOURCE_DIR}/tests/data" "${suite}.*")

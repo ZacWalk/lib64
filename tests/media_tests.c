@@ -979,6 +979,9 @@ static const state_corruption corruptions[] = {
 	{offsetof(c64_machine_state, sid) + offsetof(c64_sid_chip, voices) + offsetof(c64_voice, envelope) +
          offsetof(c64_env, rate),
      2, 0x55, "an envelope rate that is none of the chip's"},
+	{offsetof(c64_machine_state, deck) + offsetof(c64_tape_deck, playing), 1, 2,
+     "a tape deck's bool that is neither true nor false"},
+	{offsetof(c64_machine_state, deck) + offsetof(c64_tape_deck, pos), 1, 1, "a deck past the end of its tape"},
 };
 
 /* A snapshot's state is input: one holding what no machine's code could have made - a bool that is neither true nor

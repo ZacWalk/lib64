@@ -243,8 +243,7 @@ void c64_debug_capture(const c64_machine_state* s, c64_debug_snapshot* out)
 	out->nmi_pending = s->nmi_pending;
 	out->halted = s->cpu_halted;
 
-	const uint8_t ddr = s->RAM[0];
-	out->port = (uint8_t)((s->RAM[1] & ddr) | (0x17 & ~ddr));
+	out->port = c64_state_port_pins(s);
 	out->basic_on = s->is_basic_on;
 	out->kernal_on = s->is_kernal_on;
 	out->io_on = s->is_io_on;

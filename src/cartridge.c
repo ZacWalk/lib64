@@ -162,6 +162,11 @@ dd_status c64_cart_load(c64_machine_state* s, dd_view_u8 image)
 	}
 
 	header_length = be32(image, 0x10);
+	/* Many images state $20 for a header that is, like any other, $40 long. */
+	if (header_length == 0x20)
+	{
+		header_length = (uint32_t)CRT_HEADER_MIN;
+	}
 	if (header_length < (uint32_t)CRT_HEADER_MIN)
 	{
 		return DD_MALFORMED;
@@ -201,6 +206,7 @@ dd_status c64_cart_load(c64_machine_state* s, dd_view_u8 image)
 		uint16_t load_address;
 		uint16_t rom_size;
 		uint32_t data_off = 0;
+		size_t available; /* the bytes after the packet's header */
 		c64_cart_chip* chip;
 
 		if (memcmp(c64_view_u8_sub(image, offset, sizeof chip_signature).p, chip_signature, sizeof chip_signature) != 0)
@@ -215,6 +221,18 @@ dd_status c64_cart_load(c64_machine_state* s, dd_view_u8 image)
 		if (rom_size == 0 || rom_size > 0x4000 || !dd_size_to_u32(offset + (size_t)CHIP_HEADER, &data_off))
 		{
 			break;
+		}
+		/* A last packet whose lengths disagree with the file: an 8K chip said to be 16K or in a 16K packet, or a chip
+		   whose packet length is short of the ROM that follows. The bytes there are say what the chip is. */
+		available = length - offset - (size_t)CHIP_HEADER;
+		if (available == 0x2000 && packet_length == (uint32_t)CHIP_HEADER + 0x4000)
+		{
+			rom_size = 0x2000;
+			packet_length = (uint32_t)CHIP_HEADER + 0x2000;
+		}
+		else if (available == rom_size)
+		{
+			packet_length = (uint32_t)CHIP_HEADER + rom_size;
 		}
 		/* Compare by subtraction: passing both tests gives 16 + rom_size <= packet_length <= length - offset, so the
 		   payload is in bounds and offset always advances by at least 17. */

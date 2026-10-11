@@ -519,7 +519,7 @@ static dd_status write_padded_tape(dd_test* t, dd_string path, size_t size)
 	return status;
 }
 
-/* A host takes a file under 4 MiB and refuses one of 4 MiB or more. */
+/* A host takes a file under 8 MiB and refuses one of 8 MiB or more. */
 static void test_file_limit(dd_test* t)
 {
 	uint8_t under_path[PATH_CAP];
@@ -549,7 +549,7 @@ static void test_file_limit(dd_test* t)
 	{
 		if (DD_EXPECT_OK(t, c64_machine_create(&machine, t->alloc, &m)))
 		{
-			(void)dd_test_expect(t, c64_session_boot(s, m) == DD_OK, "a host takes a file just under 4 MiB", __FILE__,
+			(void)dd_test_expect(t, c64_session_boot(s, m) == DD_OK, "a host takes a file just under 8 MiB", __FILE__,
 			                     __LINE__);
 			DD_EXPECT_STATUS(t, DD_EXISTS, c64_session_boot(s, m));
 			DD_EXPECT_STATUS(t, DD_EXISTS, c64_session_start(s));
@@ -568,9 +568,47 @@ static void test_file_limit(dd_test* t)
 		}
 		c64_session_destroy(s, t->alloc);
 	}
-	/* 8 MiB given back at once: what cannot go now goes with the run's folder. */
+	/* 16 MiB given back at once: what cannot go now goes with the run's folder. */
 	(void)sys_path_delete(under, NULL);
 	(void)sys_path_delete(at_limit, NULL);
+}
+
+/* A file the host has already, from inside an archive say, runs from a copy: the path beside it is not read. */
+static void test_file_given(dd_test* t)
+{
+	uint8_t path[PATH_CAP];
+	c64_session* s = NULL;
+	c64_machine* m = NULL;
+	c64_config machine;
+	c64_session_config config = session_config(t, fixture_path(t, "no-such-file.zip",
+	                                                           dd_slice_u8_make(path, sizeof path)));
+	const dd_view_u8 prg = dd_test_fixture(t, "example.prg");
+	uint8_t* bytes = (uint8_t*)dd_alloc(t->alloc, prg.len);
+	dd_status status;
+	memset(&machine, 0, sizeof machine);
+	machine.roms = c64_roms_builtin();
+	if (!DD_EXPECT(t, bytes != NULL && prg.len != 0))
+	{
+		return;
+	}
+	memcpy(bytes, prg.p, prg.len);
+	config.file = dd_view_u8_make(bytes, prg.len);
+	status = c64_session_create(&config, t->alloc, &s);
+	memset(bytes, 0, prg.len);
+	dd_free(t->alloc, bytes, prg.len);
+	if (DD_EXPECT_OK(t, status))
+	{
+		if (DD_EXPECT_OK(t, c64_machine_create(&machine, t->alloc, &m)))
+		{
+			DD_EXPECT_OK(t, c64_session_boot(s, m));
+			DD_EXPECT(t, c64_machine_autostarting(m));
+			c64_machine_destroy(m, t->alloc);
+		}
+		c64_session_destroy(s, t->alloc);
+	}
+	/* Only the length is looked at before a file too large is refused. */
+	config.file.len = (size_t)C64_SESSION_FILE_LIMIT;
+	DD_EXPECT_STATUS(t, DD_TOO_LARGE, c64_session_create(&config, t->alloc, &s));
 }
 
 static void test_joystick_holders(dd_test* t)
@@ -626,9 +664,13 @@ static void test_joystick_holders(dd_test* t)
 }
 
 static const dd_test_case host_cases[] = {
-	{"session_thread", test_session_thread}, {"host_threads", test_host_threads},
-	{"session_block", test_session_block},   {"host_keys", test_host_keys},
-	{"file_limit", test_file_limit},         {"joystick_holders", test_joystick_holders},
+	{"session_thread", test_session_thread},
+	{"host_threads", test_host_threads},
+	{"session_block", test_session_block},
+	{"host_keys", test_host_keys},
+	{"file_limit", test_file_limit},
+	{"file_given", test_file_given},
+	{"joystick_holders", test_joystick_holders},
 };
 
 const dd_test_suite c64_host_suite = {"host", host_cases, sizeof host_cases / sizeof host_cases[0]};

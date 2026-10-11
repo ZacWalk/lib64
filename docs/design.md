@@ -45,7 +45,7 @@ and it makes no sound and draws no picture.
 | Region | Holds | In a snapshot |
 | --- | --- | --- |
 | `struct c64_machine`, before the state | a magic number, the KERNAL's LOAD and editor addresses, the config and its ROMs, the media views, the picture, the key queue (`C64_KEY_QUEUE_CAPACITY`) | no |
-| `c64_machine_state` up to `dbg` | the CPU, RAM, colour RAM and the banking, the interrupt lines, both CIAs, the VIC-II, the SID and its timed writes, the cartridge, the media's prints, the program and text waiting to start, the tune player, the joysticks and the key matrix | yes |
+| `c64_machine_state` up to `dbg` | the CPU, RAM, colour RAM and the banking, the interrupt lines, both CIAs, the VIC-II, the SID and its timed writes, the cartridge, the media's prints, the tape deck, the program and text waiting to start, the tune player, the joysticks and the key matrix | yes |
 | `dbg`, the state's last member | the debugger: breakpoints, watchpoints, traps, and the refs of the trace and the profile | no |
 | the scratch | `C64_SCRATCH_BYTES` (128 KiB) | no |
 | the trace ring | the config's `trace_capacity` entries | no |
@@ -71,6 +71,7 @@ the machine lets it go:
 | the picture | another picture, an empty one, or the machine is destroyed |
 | a disk or a CRT | it is ejected or replaced; both stay through a reset, as in a real machine |
 | a tune | a reset or another tune |
+| a TAP | a reset or another tape |
 | a program to start, or a tape's | it is placed in RAM, or a reset |
 
 `c64_machine_load_prg` copies the program at once. Each line is drawn into the picture as the raster passes it; with no
@@ -115,7 +116,8 @@ sub-tune from the tune's bytes.
 - **The length cache** (`c64_sid_length_cache`) is plain data the caller places: `C64_SID_LENGTH_CACHE` lengths keyed by
   the tune's FNV-1a hash, its size and the song, the newest replacing the oldest.
 - **A session** (lib64::host) is one block: the machine, the picture being drawn and the one published, and the input
-  waiting for the next frame. The file's bytes, under `C64_SESSION_FILE_LIMIT`, and the sound device's output come from
+  waiting for the next frame. The file's bytes, read from its path or copied from the config's `file`, under
+  `C64_SESSION_FILE_LIMIT`, and the sound device's output come from
   the config's allocator on the session's thread, so it must be safe on any thread. The config's strings are copied;
   its ROMs are held for the session's life.
 - **app8bit** keeps the bytes its machine holds in `held`, a slot for each role (`role_of`): a disk, a cartridge, a
@@ -275,8 +277,9 @@ of 263 lines of 65 cycles, because the emulated VIC-II is PAL. An NTSC tune's SI
 
 ## Media and the LOAD trap
 
-`c64_identify` tells a P00, T64, CRT or SID by its signature, and a disk by its size (a D64 of 35, 40 or 42 tracks, a
-D71 or a D81); any other file of at most 65,538 bytes is taken for a PRG, which has no signature.
+`c64_identify` tells a P00, T64, CRT, SID, G64, Lynx archive or TAP by its signature, a part of a Zipcode set by reading
+its sectors through, and a disk by its size (a D64 of 35, 40 or 42 tracks, a D71 or a D81); any other file of at most
+65,538 bytes is taken for a PRG, which has no signature.
 
 - **The trap**: there is no IEC bus and no 1541. When the PC reaches the KERNAL's LOAD with a disk held, the KERNAL
   mapped in and no `raw_ram`, `c64_state_kernal_load` serves the load from the disk image, taking no emulated time. A
@@ -294,14 +297,39 @@ D71 or a D81); any other file of at most 65,538 bytes is taken for a PRG, which 
   and its editor's wait at $F0F4 and $E752. Any other KERNAL gets the stock addresses, `C64_STOCK_KERNAL_LOAD` ($F4A5)
   and `C64_STOCK_EDITOR_WAIT` ($E5CD).
 
-Starting a program:
+### Packed disks
+
+A G64, a Zipcode set and a Lynx archive are not mounted: `c64_unpack_disk` writes the disk each stands for into the
+caller's buffer, of `c64_unpacked_disk_size` bytes, and the caller lists and starts that. Given one unpacked,
+`c64_list_media` and `c64_machine_autostart` answer `DD_UNSUPPORTED`.
+
+| File | Its disk |
+| --- | --- |
+| G64 | a D64 of 42 tracks, from the sectors its GCR decodes to. A sector that does not decode is left empty, so a disk whose protection lies in how its tracks are written lists but may not run; `DD_MALFORMED` without the directory's first sector |
+| Zipcode | a D64 of 35 tracks, from its four parts in any order. A part missing or given twice is `DD_TRUNCATED`; a file that is not a part, or one of a six-part set, `DD_UNSUPPORTED` |
+| Lynx | a new D64 of the archive's files, or a D81 when a D64 does not hold them; `DD_TOO_LARGE` past that. A `D` entry, a line drawn in the directory, stays one |
+
+### The tape deck
+
+A TAP is the lengths of a tape's pulses (`src/tap.c`). An autostart types `LOAD` and presses PLAY; while the program runs
+the motor, through $01, each pulse sets CIA1's FLAG at its cycle, and the KERNAL or the tape's own loader times them. The
+deck has PLAY alone: nothing rewinds or records. It needs the stock KERNAL's tape routines, so another KERNAL is refused.
+
+- `c64_machine_autostarting` stays true while the motor runs and the program reads the pulses, so a host can hurry
+  through a load; a session does, silently, as often as the tape needs it.
+- A loader that decrypts itself against the CIAs' exact timing, as Cyberload does, crashes: the timers here are not exact
+  to the cycle ([Timing and accuracy](#timing-and-accuracy)).
+
+### Starting a program
+
 
 - When the editor waits for a key (`c64_state_editor_waiting`), a program waiting to start is placed: copied, the
   banking rebuilt, and BASIC's pointers at $2D, $2F and $31 set when it loads at $0801. `c64_start_command` types `SYS`
   to its address when it loads above $0801, `RUN` when it reaches past BASIC's start, and nothing otherwise. The text
   is typed a line at a time into the keyboard buffer.
 - Typed text waits for the editor until a deadline: 10 seconds of emulated time from an autostart's cold start, long
-  enough for the KERNAL's, then 5 seconds from each line the editor takes. Text not taken by then is dropped, and past
+  enough for the KERNAL's, then 5 seconds from each line the editor takes, or 15 from
+  when a tape's motor last ran. Text not taken by then is dropped, and past
   the deadline `c64_machine_autostarting` answers false.
 - `c64_machine_autostart_disk` starts a disk's entry as a user would: the exact name, else a pattern, else the first
   program for an empty name. It builds `LOAD"name",8,1` and the start command in the scratch, resets the machine with
@@ -318,8 +346,9 @@ Starting a program:
 ## Cartridges
 
 - `c64_cart_load` reads a CRT: `DD_TRUNCATED` for an empty image or one too short for its header, `DD_UNSUPPORTED`
-  without the `C64 CARTRIDGE` signature, `DD_MALFORMED` for a header length under the minimum and `DD_TRUNCATED` for
-  one past the image. It reads CHIP packets until one does not fit or there are `C64_CART_MAX_CHIPS`, and answers
+  without the `C64 CARTRIDGE` signature, `DD_MALFORMED` for a header length under the minimum, but for the $20 many
+  images state, and `DD_TRUNCATED` for one past the image. A last packet whose lengths disagree with the file is read by
+  the bytes there are. It reads CHIP packets until one does not fit or there are `C64_CART_MAX_CHIPS`, and answers
   `DD_TRUNCATED` when none is whole. It parses into a fresh cartridge, taken only when it is valid.
 - A chip's bytes stay in the CRT, and the chip is an offset into them.
 - The hardware types, the `C64_CART_` constants in `src/cartridge.h`, are the normal cartridge and 19 others, from
@@ -418,6 +447,8 @@ How app8bit runs its machine; [app.md](app.md) says what it does, [mcp.md](mcp.m
 | `src/sid.c` | `c64_sid_chip_clock`, `c64_sid_chip_fits` |
 | `src/machine_sid.c` | `c64_machine_load_sid`, `c64_sid_player_step`, `c64_machine_set_audio_enabled`, `c64_machine_generate_audio` |
 | `src/machine_media.c` | `c64_media_hold`, `c64_state_kernal_load`, `c64_state_editor_waiting`, `c64_start_command`, `c64_machine_autostart_disk`, `c64_machine_insert_disk` |
+| `src/disk_image.c` | `c64_unpacked_disk_size`, `c64_unpack_disk` |
+| `src/tap.c` | `c64_check_tap`, `c64_tap_first_file`, `c64_tape_play`, `c64_tape_step` |
 | `src/disk.c`, `src/listing.c` | `c64_identify`, `c64_read_disk_directory`, `c64_read_tape_directory`, `c64_list_media` |
 | `src/cartridge.c` | `c64_cart_load`, `c64_cart_reset`, `c64_cart_fits` |
 | `src/debug.c` | `c64_debug_capture`, `c64_debug_rebuild_masks`, `c64_debug_on_read`, `c64_debug_record_trace` |
