@@ -32,8 +32,12 @@ jobs:
         shell: pwsh
         run: ./dd.ps1 test --non-interactive
 
-  # The library and its suite through the same dd driver and its Linux presets.
-  # The app is Windows-only, so Linux has no app and no manifest check.
+  # The library, its suite and the app through the same dd driver and its Linux
+  # presets; the app's self-test runs on SDL's offscreen video driver, and the
+  # manifest check is Windows-only. libdesktop's Linux backend builds SDL3, which
+  # drives X11, Wayland, PulseAudio, ALSA and PipeWire through these headers, sets
+  # text with Pango, fontconfig and FreeType, and links the system's libcurl,
+  # libjpeg-turbo and libmtp.
   linux:
     runs-on: ubuntu-24.04
 
@@ -43,8 +47,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y g++ cmake ninja-build
+      - name: Install toolchain and libdesktop's development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake ninja-build pkg-config libpango1.0-dev libfontconfig-dev libfreetype-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libgles-dev libdrm-dev \
+            libgbm-dev libdecor-0-dev libdbus-1-dev libudev-dev \
+            libpulse-dev libasound2-dev libpipewire-0.3-dev libcurl4-openssl-dev libjpeg-turbo8-dev libmtp-dev
 
       - name: Check native toolchain
         shell: pwsh
@@ -53,6 +63,39 @@ jobs:
       - name: Build and test Debug and Release
         shell: pwsh
         run: ./dd.ps1 test --non-interactive
+
+  # The Linux job on Arm's runner. dd drives x64 hosts only, so this configures,
+  # builds and tests the same Linux presets with CMake and CTest as dd test does,
+  # going on to Debug when Release fails.
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain and libdesktop's development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake ninja-build pkg-config libpango1.0-dev libfontconfig-dev libfreetype-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libgles-dev libdrm-dev \
+            libgbm-dev libdecor-0-dev libdbus-1-dev libudev-dev \
+            libpulse-dev libasound2-dev libpipewire-0.3-dev libcurl4-openssl-dev libjpeg-turbo8-dev libmtp-dev
+
+      - name: Build and test Debug and Release
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($config in 'release', 'debug') {
+            cmake --preset "linux-$config"
+            if (-not $LASTEXITCODE) { cmake --build --preset "linux-$config" --parallel ([Environment]::ProcessorCount) -- -k 0 }
+            if (-not $LASTEXITCODE) { ctest --preset "linux-$config" --output-on-failure --no-tests=error --timeout 120 }
+            if ($LASTEXITCODE) { $failed += $config }
+          }
+          if ($failed) { throw "Build or test failed: $($failed -join ', ')" }
 
   # dd drives x64 only, so this job enters the x86 MSVC environment itself.
   # Release is the configuration Diffractor ships at 32 bits.

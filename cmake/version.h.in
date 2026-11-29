@@ -1,0 +1,12 @@
+#pragma once
+
+// lib64 by Zac Walker
+//
+// The version of lib64 a host is built against. Generated from the version in
+// CMakeLists.txt's project() each time the build is configured: edit that, not
+// this.
+
+#define LIB64_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define LIB64_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define LIB64_VERSION_PATCH @PROJECT_VERSION_PATCH@
+#define LIB64_VERSION_STRING "@PROJECT_VERSION@"

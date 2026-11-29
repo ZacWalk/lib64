@@ -3,11 +3,14 @@
 // Headless behavioural test suite: 6502 CPU, VIC-II, CIA and assembler tests,
 // plus boot/BASIC/SID/disk checks and the command-line test runners.
 
-#include "disk.h"
-#include "machine.h"
+#include "lib64/keyboard.h"
+#include "lib64/machine.h"
+#include "lib64/media.h"
 #include "assembler.h"
 #include "debug.h"
+#include "machine_state.h"
 #include "opcodes.h"
+#include "tests.h"
 
 #include <algorithm>
 #include <cctype>
@@ -17,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -27,6 +31,8 @@
 #ifdef _MSC_VER
 #include <crtdbg.h>
 #endif
+
+using namespace lib64;
 
 namespace
 {
@@ -42,7 +48,7 @@ namespace
 
 	bool screen_contains(const machine& c64, const std::string_view text)
 	{
-		const auto* screen = c64._state->RAM + text_video_mem_offset;
+		const auto* screen = state(c64).RAM + text_video_mem_offset;
 		for (size_t offset = 0; offset + text.size() <= 1000; ++offset)
 		{
 			bool matches = true;
@@ -84,15 +90,38 @@ namespace
 		}
 	}
 
+	// A key typed straight into the KERNAL's keyboard buffer, an ASCII letter as
+	// the upper case a C64 types, when the buffer has room.
+	void add_char(machine& c64, const char c)
+	{
+		auto& s = state(c64);
+		const auto length = s.RAM[mem_length_of_keyboard_buffer];
+		if (length >= 10) return;
+		const auto v = static_cast<uint8_t>(c);
+		s.RAM[mem_keyboard_buffer + length] = v >= 'a' && v <= 'z' ? static_cast<uint8_t>(v - 'a' + 'A') : v;
+		s.RAM[mem_length_of_keyboard_buffer] = static_cast<uint8_t>(length + 1);
+	}
+
 	void type_line(machine& c64, const std::string_view text)
 	{
 		for (const auto c : text)
 		{
-			while (c64._state->RAM[mem_length_of_keyboard_buffer] >= 10) c64.exec(20'000);
-			c64.add_char(c);
+			while (state(c64).RAM[mem_length_of_keyboard_buffer] >= 10) c64.exec(20'000);
+			add_char(c64, c);
 		}
-		while (c64._state->RAM[mem_length_of_keyboard_buffer] >= 10) c64.exec(20'000);
-		c64.add_char(13);
+		while (state(c64).RAM[mem_length_of_keyboard_buffer] >= 10) c64.exec(20'000);
+		add_char(c64, 13);
+	}
+
+	// Keys pressed together at their key_positions, then let go, as a host presses
+	// them, with frames after for the KERNAL's scan to take them.
+	void tap_keys(machine& c64, const std::initializer_list<key> keys)
+	{
+		for (const key k : keys)
+			for (const auto [row, col] : key_positions(k)) c64.queue_key(row, col, true);
+		for (const key k : keys)
+			for (const auto [row, col] : key_positions(k)) c64.queue_key(row, col, false);
+		for (int i = 0; i < 3; ++i) c64.exec(pal_cycles_per_frame);
 	}
 
 	std::vector<uint8_t> read_file(const std::filesystem::path& path)
@@ -107,29 +136,41 @@ namespace
 		return bytes;
 	}
 
+	const char* format_name(const disk_format format)
+	{
+		switch (format)
+		{
+		case disk_format::d64: return "D64";
+		case disk_format::d71: return "D71";
+		case disk_format::d81: return "D81";
+		}
+		return "unknown";
+	}
+
 	bool list_disk(const std::filesystem::path& path, disk_directory* parsed = nullptr)
 	{
 		const auto bytes = read_file(path);
-		disk_directory directory;
-		if (!read_disk_directory(bytes.data(), bytes.size(), directory))
+		auto directory = read_disk_directory(bytes);
+		if (!directory)
 		{
-			std::cerr << "Unable to read disk directory: " << path.string() << '\n';
+			std::cerr << "Unable to read disk directory: " << path.string() << ": " << describe(directory.error())
+					  << '\n';
 			return false;
 		}
 
-		std::cout << disk_format_name(directory.format) << " disk: \"" << directory.name << "\"";
-		if (!directory.id.empty()) std::cout << " ID " << directory.id;
+		std::cout << format_name(directory->format) << " disk: \"" << directory->name << "\"";
+		if (!directory->id.empty()) std::cout << " ID " << directory->id;
 		std::cout << '\n';
-		for (const auto& entry : directory.entries)
+		for (const auto& entry : directory->entries)
 		{
-			std::cout << "  " << entry.blocks << "  \"" << entry.filename << "\" " << entry.type;
-			if (!entry.closed) std::cout << '*';
-			if (entry.locked) std::cout << '<';
+			std::cout << "  " << entry.blocks << "  \"" << entry.filename << "\" " << entry.type_name();
+			if (!entry.closed()) std::cout << '*';
+			if (entry.locked()) std::cout << '<';
 			std::cout << '\n';
 		}
-		std::cout << "  " << directory.free_blocks << " blocks free.\n";
+		std::cout << "  " << directory->free_blocks << " blocks free.\n";
 
-		if (parsed) *parsed = std::move(directory);
+		if (parsed) *parsed = std::move(directory).value();
 		return true;
 	}
 
@@ -139,13 +180,12 @@ namespace
 		                   [prefix](const auto& entry) { return entry.filename.starts_with(prefix); });
 	}
 
-	bool recognizes_empty_disk(const size_t image_size, const size_t header_offset,
-	                           const disk_image_format expected_format)
+	bool recognizes_empty_disk(const size_t image_size, const size_t header_offset, const disk_format expected_format)
 	{
 		std::vector<uint8_t> bytes(image_size);
 		bytes[header_offset] = 0;
-		disk_directory directory;
-		return read_disk_directory(bytes.data(), bytes.size(), directory) && directory.format == expected_format;
+		const auto directory = read_disk_directory(bytes);
+		return directory && directory->format == expected_format;
 	}
 
 	// 10 PRINT "<text>" as a .prg loading at BASIC's start, $0801.
@@ -249,28 +289,27 @@ namespace
 		return result;
 	}
 
-	struct test_runner
-	{
-		int failures = 0;
-		int checks = 0;
-
-		void check(const bool result, const std::string_view name)
-		{
-			++checks;
-			std::cout << (result ? "PASS " : "FAIL ") << name << '\n';
-			if (!result) ++failures;
-		}
-	};
-
 	// An I/O register or colour RAM cell, as a reference into the chip's own
 	// storage, bypassing the bus and its side effects.
 	uint8_t& io(machine& m, const uint16_t address)
 	{
-		auto* s = m._state;
+		auto* s = &state(m);
 		if (address >= 0xD800 && address < 0xDC00) return s->color_ram[address & 0x3FF];
 		if (address >= 0xDC00 && address < 0xDD00) return s->cia1.regs[address & 0x0F];
 		if (address >= 0xDD00 && address < 0xDE00) return s->cia2.regs[address & 0x0F];
 		return s->vic.regs[address & 0x3F];
+	}
+
+	// The VIC alone, run from the top of a frame to the end of a raster line with
+	// the CPU still, drawing each line as a frame does: its bad lines and sprite
+	// DMA bring it to the line from the registers and memory as they stand.
+	void draw_through(machine& m, const int line)
+	{
+		auto& s = state(m);
+		s.render_enabled = true;
+		s.vic.raster_line = 0;
+		s.vic.line_cycle = 0;
+		while (s.vic.raster_line <= line) s.tick_vic(63);
 	}
 
 	// ======================================================================
@@ -283,14 +322,14 @@ namespace
 	{
 		machine m;
 
-		cpu_test() { m._state->raw_ram = true; }
+		cpu_test() { state(m).raw_ram = true; }
 
 		void poke(uint16_t addr, std::initializer_list<uint8_t> bytes)
 		{
-			for (const uint8_t b : bytes) m._state->RAM[addr++] = b;
+			for (const uint8_t b : bytes) state(m).RAM[addr++] = b;
 		}
 
-		void poke(uint16_t addr, uint8_t value) { m._state->RAM[addr] = value; }
+		void poke(uint16_t addr, uint8_t value) { state(m).RAM[addr] = value; }
 
 		// Load code at $0200, append a JMP-to-self trap, run until it traps.
 		void run_prog(std::vector<uint8_t> code)
@@ -301,17 +340,17 @@ namespace
 			code.push_back(static_cast<uint8_t>(trap & 0xFF));
 			code.push_back(static_cast<uint8_t>((trap >> 8) & 0xFF));
 			uint16_t p = base;
-			for (const uint8_t b : code) m._state->RAM[p++] = b;
+			for (const uint8_t b : code) state(m).RAM[p++] = b;
 
-			m._state->cpu.a = m._state->cpu.x = m._state->cpu.y = 0;
-			m._state->cpu.sp = 0xFD;
-			m._state->cpu.status = FLAG_CONSTANT;
-			m._state->cpu.pc = base;
+			state(m).cpu.a = state(m).cpu.x = state(m).cpu.y = 0;
+			state(m).cpu.sp = 0xFD;
+			state(m).cpu.status = FLAG_CONSTANT;
+			state(m).cpu.pc = base;
 			for (int i = 0; i < 100000; ++i)
 			{
-				const uint16_t before = m._state->cpu.pc;
+				const uint16_t before = state(m).cpu.pc;
 				m.exec(1);
-				if (m._state->cpu.pc == before) break;
+				if (state(m).cpu.pc == before) break;
 			}
 		}
 
@@ -319,19 +358,19 @@ namespace
 		int64_t instr_cycles(std::initializer_list<uint8_t> code, uint8_t init_status = FLAG_CONSTANT)
 		{
 			uint16_t p = 0x0200;
-			for (const uint8_t b : code) m._state->RAM[p++] = b;
-			m._state->cpu.pc = 0x0200;
-			m._state->cpu.status = init_status;
-			const int64_t before = m._state->clock_ticks;
+			for (const uint8_t b : code) state(m).RAM[p++] = b;
+			state(m).cpu.pc = 0x0200;
+			state(m).cpu.status = init_status;
+			const int64_t before = state(m).clock_ticks;
 			m.exec(1);
-			return m._state->clock_ticks - before;
+			return state(m).clock_ticks - before;
 		}
 
-		uint8_t a() const { return m._state->cpu.a; }
-		uint8_t x() const { return m._state->cpu.x; }
-		uint8_t y() const { return m._state->cpu.y; }
-		uint8_t mem(uint16_t addr) const { return m._state->RAM[addr]; }
-		bool flag(uint8_t f) const { return (m._state->cpu.status & f) != 0; }
+		uint8_t a() const { return state(m).cpu.a; }
+		uint8_t x() const { return state(m).cpu.x; }
+		uint8_t y() const { return state(m).cpu.y; }
+		uint8_t mem(uint16_t addr) const { return state(m).RAM[addr]; }
+		bool flag(uint8_t f) const { return (state(m).cpu.status & f) != 0; }
 	};
 
 	void run_cpu_tests(test_runner& tests)
@@ -397,9 +436,9 @@ namespace
 		{ cpu_test t; tests.check(t.instr_cycles({0xA9, 0x00}) == 2, "cycles: LDA # = 2"); }
 		{ cpu_test t; tests.check(t.instr_cycles({0xA5, 0x00}) == 3, "cycles: LDA zp = 3"); }
 		{ cpu_test t; tests.check(t.instr_cycles({0xAD, 0x00, 0x02}) == 4, "cycles: LDA abs = 4"); }
-		{ cpu_test t; t.m._state->cpu.x = 1; tests.check(t.instr_cycles({0xBD, 0x00, 0x02}) == 4, "cycles: LDA abs,X no page cross = 4"); }
-		{ cpu_test t; t.m._state->cpu.x = 1; tests.check(t.instr_cycles({0xBD, 0xFF, 0x02}) == 5, "cycles: LDA abs,X page cross = 5"); }
-		{ cpu_test t; t.m._state->cpu.y = 1; tests.check(t.instr_cycles({0xB9, 0xFF, 0x02}) == 5, "cycles: LDA abs,Y page cross = 5"); }
+		{ cpu_test t; state(t.m).cpu.x = 1; tests.check(t.instr_cycles({0xBD, 0x00, 0x02}) == 4, "cycles: LDA abs,X no page cross = 4"); }
+		{ cpu_test t; state(t.m).cpu.x = 1; tests.check(t.instr_cycles({0xBD, 0xFF, 0x02}) == 5, "cycles: LDA abs,X page cross = 5"); }
+		{ cpu_test t; state(t.m).cpu.y = 1; tests.check(t.instr_cycles({0xB9, 0xFF, 0x02}) == 5, "cycles: LDA abs,Y page cross = 5"); }
 		{ cpu_test t; tests.check(t.instr_cycles({0x4C, 0x00, 0x02}) == 3, "cycles: JMP abs = 3"); }
 		{ cpu_test t; tests.check(t.instr_cycles({0x20, 0x00, 0x02}) == 6, "cycles: JSR = 6"); }
 		{ cpu_test t; tests.check(t.instr_cycles({0xF0, 0x02}, FLAG_CONSTANT) == 2, "cycles: branch not taken = 2"); }
@@ -419,11 +458,11 @@ namespace
 		{ cpu_test t; t.run_prog({0xA9, 0xFF, 0x4B, 0x03}); tests.check(t.a() == 0x01 && t.flag(FLAG_CARRY), "ALR ANDs then shifts right"); }
 		{ cpu_test t; t.run_prog({0x38, 0xA9, 0xFF, 0x6B, 0xC0}); tests.check(t.a() == 0xE0 && t.flag(FLAG_CARRY) && !t.flag(FLAG_OVERFLOW), "ARR rotates and sets C from bit 6"); }
 		{ cpu_test t; t.run_prog({0xA9, 0xF0, 0xA2, 0x3C, 0xCB, 0x10}); tests.check(t.x() == 0x20 && t.flag(FLAG_CARRY), "SBX subtracts from A AND X"); }
-		{ cpu_test t; t.poke(0x0300, 0x0F); t.run_prog({0xA0, 0x00, 0xBB, 0x00, 0x03}); tests.check(t.a() == 0x0D && t.x() == 0x0D && t.m._state->cpu.sp == 0x0D, "LAS ANDs memory with SP into A, X and SP"); }
+		{ cpu_test t; t.poke(0x0300, 0x0F); t.run_prog({0xA0, 0x00, 0xBB, 0x00, 0x03}); tests.check(t.a() == 0x0D && t.x() == 0x0D && state(t.m).cpu.sp == 0x0D, "LAS ANDs memory with SP into A, X and SP"); }
 		{ cpu_test t; t.run_prog({0xA2, 0xFF, 0xA0, 0x01, 0x9E, 0x00, 0x03}); tests.check(t.mem(0x0301) == 0x04, "SHX stores X AND the high byte plus one"); }
-		{ cpu_test t; t.m._state->cpu.y = 1; tests.check(t.instr_cycles({0xBF, 0xFF, 0x02}) == 5, "cycles: LAX abs,Y page cross = 5"); }
+		{ cpu_test t; state(t.m).cpu.y = 1; tests.check(t.instr_cycles({0xBF, 0xFF, 0x02}) == 5, "cycles: LAX abs,Y page cross = 5"); }
 		{ cpu_test t; tests.check(t.instr_cycles({0xDB, 0x00, 0x03}) == 7, "cycles: DCP abs,Y = 7"); }
-		{ cpu_test t; t.m._state->cpu.x = 1; tests.check(t.instr_cycles({0x1C, 0xFF, 0x02}) == 5, "cycles: NOP abs,X page cross = 5"); }
+		{ cpu_test t; state(t.m).cpu.x = 1; tests.check(t.instr_cycles({0x1C, 0xFF, 0x02}) == 5, "cycles: NOP abs,X page cross = 5"); }
 		// clang-format on
 	}
 
@@ -466,9 +505,9 @@ namespace
 		}
 	}
 
-	// Direct VIC-II graphics validation: set up registers + video memory, render
-	// a single raster line with the real renderer, and assert exact framebuffer
-	// pixels / collision / raster behaviour.
+	// Direct VIC-II graphics validation: set up registers + video memory, run the
+	// VIC through a frame to a raster line with the real renderer, and assert exact
+	// framebuffer pixels / collision / raster behaviour.
 	void run_vic_tests(test_runner& tests)
 	{
 		constexpr int W = VIC_FB_WIDTH;
@@ -488,30 +527,30 @@ namespace
 		// --- Raster counter + raster interrupt (driven directly, no CPU) ---
 		{
 			machine m;
-			m._state->vic = vic_chip{};
-			m._state->vic.raster_compare = 100;
-			m._state->vic.irq_enable = 0x01;
-			m._state->irq_pending = false;
-			for (int i = 0; i < 400; ++i) m._state->tick_vic(63); // one raster line per call
-			tests.check((m._state->vic.irq_status & 0x01) != 0, "VIC: raster compare sets the IRQ flag");
-			tests.check((m._state->vic.irq_status & 0x80) != 0, "VIC: enabled raster IRQ asserts (bit 7)");
-			tests.check(m._state->irq_pending, "VIC: raster IRQ raises the CPU IRQ line");
-			m._state->write_vic(0xD019, 0x01);
-			tests.check((m._state->vic.irq_status & 0x81) == 0, "VIC: writing $D019 acknowledges the raster IRQ");
+			state(m).vic = vic_chip{};
+			state(m).vic.raster_compare = 100;
+			state(m).vic.irq_enable = 0x01;
+			state(m).irq_pending = false;
+			for (int i = 0; i < 400; ++i) state(m).tick_vic(63); // one raster line per call
+			tests.check((state(m).vic.irq_status & 0x01) != 0, "VIC: raster compare sets the IRQ flag");
+			tests.check((state(m).vic.irq_status & 0x80) != 0, "VIC: enabled raster IRQ asserts (bit 7)");
+			tests.check(state(m).irq_pending, "VIC: raster IRQ raises the CPU IRQ line");
+			state(m).write_vic(0xD019, 0x01);
+			tests.check((state(m).vic.irq_status & 0x81) == 0, "VIC: writing $D019 acknowledges the raster IRQ");
 		}
 
 		// --- Standard character mode ---
 		{
 			machine m;
 			setup_text(m);
-			m._state->RAM[0x0400] = 1;                // char code 1 at screen (0,0)
-			m._state->RAM[0x2000 + 1 * 8 + 0] = 0x80; // glyph row 0: leftmost pixel set
-			io(m, 0xD800) = 1;                        // colour RAM = white
-			vic_render_scanline(m._state, 51);        // raster 51 -> top pixel row of char row 0
-			const auto* fb = m.framebuffer();
-			tests.check(fb[BY * W + BX + 0] == vic_palette[1], "VIC: character foreground pixel");
-			tests.check(fb[BY * W + BX + 1] == vic_palette[6], "VIC: character background pixel");
-			tests.check(fb[BY * W + 0] == vic_palette[14], "VIC: border pixel outside the screen");
+			state(m).RAM[0x0400] = 1;                // char code 1 at screen (0,0)
+			state(m).RAM[0x2000 + 1 * 8 + 0] = 0x80; // glyph row 0: leftmost pixel set
+			io(m, 0xD800) = 1;                       // colour RAM = white
+			draw_through(m, 51);                     // raster 51 -> top pixel row of char row 0
+			const auto fb = m.framebuffer();
+			tests.check(fb[BY * W + BX + 0] == palette[1], "VIC: character foreground pixel");
+			tests.check(fb[BY * W + BX + 1] == palette[6], "VIC: character background pixel");
+			tests.check(fb[BY * W + 0] == palette[14], "VIC: border pixel outside the screen");
 		}
 
 		// --- Multicolor character mode ---
@@ -521,45 +560,45 @@ namespace
 			io(m, 0xD016) |= 0x10; // MCM
 			io(m, 0xD022) = 8;     // background 1 orange
 			io(m, 0xD023) = 5;     // background 2 green
-			m._state->RAM[0x0400] = 1;
-			io(m, 0xD800) = 0x08 | 3;                 // multicolor flag + foreground colour 3 (cyan)
-			m._state->RAM[0x2000 + 1 * 8 + 0] = 0x1B; // bit-pairs 00 01 10 11
-			vic_render_scanline(m._state, 51);
-			const auto* fb = m.framebuffer();
-			tests.check(fb[BY * W + BX + 0] == vic_palette[6], "VIC: multicolor pair 00 = background 0");
-			tests.check(fb[BY * W + BX + 2] == vic_palette[8], "VIC: multicolor pair 01 = background 1");
-			tests.check(fb[BY * W + BX + 4] == vic_palette[5], "VIC: multicolor pair 10 = background 2");
-			tests.check(fb[BY * W + BX + 6] == vic_palette[3], "VIC: multicolor pair 11 = foreground");
+			state(m).RAM[0x0400] = 1;
+			io(m, 0xD800) = 0x08 | 3;                // multicolor flag + foreground colour 3 (cyan)
+			state(m).RAM[0x2000 + 1 * 8 + 0] = 0x1B; // bit-pairs 00 01 10 11
+			draw_through(m, 51);
+			const auto fb = m.framebuffer();
+			tests.check(fb[BY * W + BX + 0] == palette[6], "VIC: multicolor pair 00 = background 0");
+			tests.check(fb[BY * W + BX + 2] == palette[8], "VIC: multicolor pair 01 = background 1");
+			tests.check(fb[BY * W + BX + 4] == palette[5], "VIC: multicolor pair 10 = background 2");
+			tests.check(fb[BY * W + BX + 6] == palette[3], "VIC: multicolor pair 11 = foreground");
 		}
 
 		// --- Standard bitmap mode ---
 		{
 			machine m;
 			setup_text(m);
-			io(m, 0xD011) |= 0x20;            // BMM
-			m._state->RAM[0x0400] = 0x1C;     // cell colours: fg=1 white, bg=12 grey
-			m._state->RAM[0x2000 + 0] = 0x80; // bitmap row 0: leftmost bit set
-			vic_render_scanline(m._state, 51);
-			const auto* fb = m.framebuffer();
-			tests.check(fb[BY * W + BX + 0] == vic_palette[1], "VIC: bitmap foreground pixel");
-			tests.check(fb[BY * W + BX + 1] == vic_palette[12], "VIC: bitmap background pixel");
+			io(m, 0xD011) |= 0x20;           // BMM
+			state(m).RAM[0x0400] = 0x1C;     // cell colours: fg=1 white, bg=12 grey
+			state(m).RAM[0x2000 + 0] = 0x80; // bitmap row 0: leftmost bit set
+			draw_through(m, 51);
+			const auto fb = m.framebuffer();
+			tests.check(fb[BY * W + BX + 0] == palette[1], "VIC: bitmap foreground pixel");
+			tests.check(fb[BY * W + BX + 1] == palette[12], "VIC: bitmap background pixel");
 		}
 
 		// --- Sprite rendering ---
 		{
 			machine m;
 			setup_text(m);
-			io(m, 0xD015) = 0x01;              // sprite 0 enabled
-			io(m, 0xD000) = 100;               // X
-			io(m, 0xD001) = 60;                // Y
-			m._state->RAM[0x07F8] = 0x20;      // sprite 0 pointer -> data at $0800
-			m._state->RAM[0x0800] = 0x80;      // top-left pixel of the sprite
-			io(m, 0xD027) = 2;                 // sprite 0 colour red
-			vic_render_scanline(m._state, 61); // sprite's top row
-			const auto* fb = m.framebuffer();
+			io(m, 0xD015) = 0x01;        // sprite 0 enabled
+			io(m, 0xD000) = 100;         // X
+			io(m, 0xD001) = 60;          // Y
+			state(m).RAM[0x07F8] = 0x20; // sprite 0 pointer -> data at $0800
+			state(m).RAM[0x0800] = 0x80; // top-left pixel of the sprite
+			io(m, 0xD027) = 2;           // sprite 0 colour red
+			draw_through(m, 61);         // sprite's top row
+			const auto fb = m.framebuffer();
 			const int y = 60 - 50 + BY;   // sprite_y
 			const int sx = 100 - 24 + BX; // sprite_x
-			tests.check(fb[y * W + sx] == vic_palette[2], "VIC: sprite pixel rendered at expected position");
+			tests.check(fb[y * W + sx] == palette[2], "VIC: sprite pixel rendered at expected position");
 		}
 
 		// --- Sprite-to-sprite collision ---
@@ -571,15 +610,15 @@ namespace
 			io(m, 0xD001) = 60;
 			io(m, 0xD002) = 100;
 			io(m, 0xD003) = 60; // same position
-			m._state->RAM[0x07F8] = 0x20;
-			m._state->RAM[0x07F9] = 0x20;
-			m._state->RAM[0x0800] = 0x80;
+			state(m).RAM[0x07F8] = 0x20;
+			state(m).RAM[0x07F9] = 0x20;
+			state(m).RAM[0x0800] = 0x80;
 			io(m, 0xD01E) = 0;
-			m._state->vic.irq_enable = 0x02; // enable the sprite-sprite collision IRQ
-			vic_render_scanline(m._state, 61);
+			state(m).vic.irq_enable = 0x02; // enable the sprite-sprite collision IRQ
+			draw_through(m, 61);
 			tests.check((io(m, 0xD01E) & 0x03) == 0x03, "VIC: sprite-sprite collision flags both sprites");
-			tests.check((m._state->vic.irq_status & 0x02) != 0, "VIC: sprite-sprite collision latches $D019 bit 1");
-			tests.check((m._state->vic.irq_status & 0x80) != 0 && m._state->irq_pending,
+			tests.check((state(m).vic.irq_status & 0x02) != 0, "VIC: sprite-sprite collision latches $D019 bit 1");
+			tests.check((state(m).vic.irq_status & 0x80) != 0 && state(m).irq_pending,
 			            "VIC: an enabled collision interrupt reaches the CPU");
 		}
 
@@ -587,13 +626,13 @@ namespace
 		{
 			machine m;
 			setup_text(m);
-			m._state->RAM[0x0400] = 1;
-			m._state->RAM[0x2000 + 1 * 8 + 0] = 0x80;
+			state(m).RAM[0x0400] = 1;
+			state(m).RAM[0x2000 + 1 * 8 + 0] = 0x80;
 			io(m, 0xD800) = 1;
 			io(m, 0xD011) &= ~0x10; // DEN off
-			vic_render_scanline(m._state, 51);
-			const auto* fb = m.framebuffer();
-			tests.check(fb[BY * W + BX + 0] == vic_palette[14] && fb[BY * W + BX + 1] == vic_palette[14],
+			draw_through(m, 51);
+			const auto fb = m.framebuffer();
+			tests.check(fb[BY * W + BX + 0] == palette[14] && fb[BY * W + BX + 1] == palette[14],
 			            "VIC: DEN off blanks the display window to border colour");
 		}
 
@@ -603,12 +642,12 @@ namespace
 			setup_text(m);
 			io(m, 0xDD00) = 0x00; // latch says bank 3, but every line is an input
 			io(m, 0xDD02) = 0x00;
-			m._state->RAM[0x0400] = 1;
-			m._state->RAM[0x2000 + 1 * 8 + 0] = 0x80;
+			state(m).RAM[0x0400] = 1;
+			state(m).RAM[0x2000 + 1 * 8 + 0] = 0x80;
 			io(m, 0xD800) = 1;
-			vic_render_scanline(m._state, 51);
-			const auto* fb = m.framebuffer();
-			tests.check(fb[BY * W + BX + 0] == vic_palette[1],
+			draw_through(m, 51);
+			const auto fb = m.framebuffer();
+			tests.check(fb[BY * W + BX + 0] == palette[1],
 			            "VIC: undriven CIA2 port A lines float high, selecting bank 0");
 		}
 
@@ -616,15 +655,15 @@ namespace
 		{
 			machine m;
 			setup_text(m);
-			for (int i = 0; i < 8; ++i) m._state->RAM[0x2000 + 1 * 8 + i] = 0xFF; // solid glyph
-			for (int c = 0; c < 40; ++c) m._state->RAM[0x0400 + 40 + c] = 1;      // fill char row 1
+			for (int i = 0; i < 8; ++i) state(m).RAM[0x2000 + 1 * 8 + i] = 0xFF; // solid glyph
+			for (int c = 0; c < 40; ++c) state(m).RAM[0x0400 + 40 + c] = 1;      // fill char row 1
 			io(m, 0xD015) = 0x01;
 			io(m, 0xD000) = 100;
 			io(m, 0xD001) = 60;
-			m._state->RAM[0x07F8] = 0x20;
-			m._state->RAM[0x0800] = 0x80;
+			state(m).RAM[0x07F8] = 0x20;
+			state(m).RAM[0x0800] = 0x80;
 			io(m, 0xD01F) = 0;
-			vic_render_scanline(m._state, 61);
+			draw_through(m, 61);
 			tests.check((io(m, 0xD01F) & 0x01) != 0, "VIC: sprite collides with foreground graphics");
 		}
 		{
@@ -633,10 +672,10 @@ namespace
 			io(m, 0xD015) = 0x01;
 			io(m, 0xD000) = 100;
 			io(m, 0xD001) = 60;
-			m._state->RAM[0x07F8] = 0x20;
-			m._state->RAM[0x0800] = 0x80;
+			state(m).RAM[0x07F8] = 0x20;
+			state(m).RAM[0x0800] = 0x80;
 			io(m, 0xD01F) = 0;
-			vic_render_scanline(m._state, 61);
+			draw_through(m, 61);
 			tests.check((io(m, 0xD01F) & 0x01) == 0, "VIC: no sprite-background collision over blank screen");
 		}
 
@@ -644,57 +683,57 @@ namespace
 		//     tests): unused bits read as 1, mirroring, raster/collision reads ---
 		{
 			machine m;
-			m._state->vic = vic_chip{};
+			state(m).vic = vic_chip{};
 			// Unused bits are forced to 1 on read regardless of what was written.
-			m._state->write_vic(0xD016, 0x00);
-			tests.check((m._state->read_vic(0xD016) & 0xC0) == 0xC0, "VIC: $D016 unused bits 6-7 read as 1");
-			m._state->write_vic(0xD018, 0x00);
-			tests.check((m._state->read_vic(0xD018) & 0x01) == 0x01, "VIC: $D018 unused bit 0 reads as 1");
-			m._state->write_vic(0xD01A, 0x00);
-			tests.check((m._state->read_vic(0xD01A) & 0xF0) == 0xF0, "VIC: $D01A unused bits 4-7 read as 1");
-			m._state->write_vic(0xD020, 0x00);
-			tests.check((m._state->read_vic(0xD020) & 0xF0) == 0xF0, "VIC: $D020 colour high nibble reads as 1");
-			tests.check(m._state->read_vic(0xD02F) == 0xFF, "VIC: non-existent $D02F reads as $FF");
+			state(m).write_vic(0xD016, 0x00);
+			tests.check((state(m).read_vic(0xD016) & 0xC0) == 0xC0, "VIC: $D016 unused bits 6-7 read as 1");
+			state(m).write_vic(0xD018, 0x00);
+			tests.check((state(m).read_vic(0xD018) & 0x01) == 0x01, "VIC: $D018 unused bit 0 reads as 1");
+			state(m).write_vic(0xD01A, 0x00);
+			tests.check((state(m).read_vic(0xD01A) & 0xF0) == 0xF0, "VIC: $D01A unused bits 4-7 read as 1");
+			state(m).write_vic(0xD020, 0x00);
+			tests.check((state(m).read_vic(0xD020) & 0xF0) == 0xF0, "VIC: $D020 colour high nibble reads as 1");
+			tests.check(state(m).read_vic(0xD02F) == 0xFF, "VIC: non-existent $D02F reads as $FF");
 
 			// The chip mirrors its 64-byte register block through $D3FF.
-			m._state->write_vic(0xD021, 0x0A);
-			tests.check((m._state->read_vic(0xD061) & 0x0F) == 0x0A,
+			state(m).write_vic(0xD021, 0x0A);
+			tests.check((state(m).read_vic(0xD061) & 0x0F) == 0x0A,
 			            "VIC: register block mirrors at $D040+ ($D061 == $D021)");
-			m._state->write_vic(0xD861, 0x0C); // mirror write lands in $D021
-			tests.check((m._state->read_vic(0xD021) & 0x0F) == 0x0C, "VIC: mirror writes reach the real register");
+			state(m).write_vic(0xD861, 0x0C); // mirror write lands in $D021
+			tests.check((state(m).read_vic(0xD021) & 0x0F) == 0x0C, "VIC: mirror writes reach the real register");
 
 			// Collision registers are read-only and clear themselves on read.
 			io(m, 0xD01E) = 0x05;
-			tests.check(m._state->read_vic(0xD01E) == 0x05, "VIC: $D01E returns the collision mask");
-			tests.check(m._state->read_vic(0xD01E) == 0x00, "VIC: $D01E clears itself after a read");
+			tests.check(state(m).read_vic(0xD01E) == 0x05, "VIC: $D01E returns the collision mask");
+			tests.check(state(m).read_vic(0xD01E) == 0x00, "VIC: $D01E clears itself after a read");
 			io(m, 0xD01F) = 0x03;
-			m._state->write_vic(0xD01F, 0xFF); // write must be ignored
-			tests.check(m._state->read_vic(0xD01F) == 0x03, "VIC: $D01F is read-only");
+			state(m).write_vic(0xD01F, 0xFF); // write must be ignored
+			tests.check(state(m).read_vic(0xD01F) == 0x03, "VIC: $D01F is read-only");
 		}
 
 		// --- Raster counter read-back ($D011 bit 7 = MSB, $D012 = low byte) ---
 		{
 			machine m;
-			m._state->vic = vic_chip{};
-			m._state->write_vic(0xD011, 0x00);
-			for (int i = 0; i < 260; ++i) m._state->tick_vic(63); // advance to raster line 260
-			tests.check(m._state->read_vic(0xD012) == (260 & 0xFF), "VIC: $D012 returns the raster line low byte");
-			tests.check((m._state->read_vic(0xD011) & 0x80) == 0x80, "VIC: $D011 bit 7 returns the raster line MSB");
+			state(m).vic = vic_chip{};
+			state(m).write_vic(0xD011, 0x00);
+			for (int i = 0; i < 260; ++i) state(m).tick_vic(63); // advance to raster line 260
+			tests.check(state(m).read_vic(0xD012) == (260 & 0xFF), "VIC: $D012 returns the raster line low byte");
+			tests.check((state(m).read_vic(0xD011) & 0x80) == 0x80, "VIC: $D011 bit 7 returns the raster line MSB");
 		}
 
 		// --- $D019 IRQ latch: bit 7 summarises enabled+pending, write acks ---
 		{
 			machine m;
-			m._state->vic = vic_chip{};
-			m._state->vic.raster_compare = 50;
-			m._state->write_vic(0xD01A, 0x01); // enable raster IRQ
-			for (int i = 0; i < 60; ++i) m._state->tick_vic(63);
-			const uint8_t status = m._state->read_vic(0xD019);
+			state(m).vic = vic_chip{};
+			state(m).vic.raster_compare = 50;
+			state(m).write_vic(0xD01A, 0x01); // enable raster IRQ
+			for (int i = 0; i < 60; ++i) state(m).tick_vic(63);
+			const uint8_t status = state(m).read_vic(0xD019);
 			tests.check((status & 0x01) == 0x01, "VIC: $D019 bit 0 latches the raster IRQ");
 			tests.check((status & 0x80) == 0x80, "VIC: $D019 bit 7 summarises an enabled IRQ");
 			tests.check((status & 0x70) == 0x70, "VIC: $D019 unused bits 4-6 read as 1");
-			m._state->write_vic(0xD019, 0x01); // acknowledge
-			tests.check((m._state->read_vic(0xD019) & 0x81) == 0x00,
+			state(m).write_vic(0xD019, 0x01); // acknowledge
+			tests.check((state(m).read_vic(0xD019) & 0x81) == 0x00,
 			            "VIC: writing $D019 acknowledges the latch and clears bit 7");
 		}
 
@@ -703,14 +742,14 @@ namespace
 			machine m;
 			setup_text(m);
 			io(m, 0xD016) = 0x00; // 38 columns
-			m._state->RAM[0x0400] = 1;
-			m._state->RAM[0x2000 + 1 * 8 + 0] = 0xFF;
+			state(m).RAM[0x0400] = 1;
+			state(m).RAM[0x2000 + 1 * 8 + 0] = 0xFF;
 			io(m, 0xD800) = 1;
-			vic_render_scanline(m._state, 51);
-			const auto* fb = m.framebuffer();
-			tests.check(fb[BY * W + BX + 6] == vic_palette[14] && fb[BY * W + BX + 7] == vic_palette[1],
+			draw_through(m, 51);
+			const auto fb = m.framebuffer();
+			tests.check(fb[BY * W + BX + 6] == palette[14] && fb[BY * W + BX + 7] == palette[1],
 			            "VIC: 38 columns draws the border over the first seven pixels");
-			tests.check(fb[BY * W + BX + 310] == vic_palette[6] && fb[BY * W + BX + 311] == vic_palette[14],
+			tests.check(fb[BY * W + BX + 310] == palette[6] && fb[BY * W + BX + 311] == palette[14],
 			            "VIC: 38 columns draws the border over the last nine pixels");
 		}
 
@@ -719,10 +758,9 @@ namespace
 			machine m;
 			setup_text(m);
 			io(m, 0xD011) = 0x13; // 24 rows
-			vic_render_scanline(m._state, 51);
-			vic_render_scanline(m._state, 55);
-			const auto* fb = m.framebuffer();
-			tests.check(fb[BY * W + BX + 10] == vic_palette[14] && fb[(BY + 4) * W + BX + 10] == vic_palette[6],
+			draw_through(m, 55);
+			const auto fb = m.framebuffer();
+			tests.check(fb[BY * W + BX + 10] == palette[14] && fb[(BY + 4) * W + BX + 10] == palette[6],
 			            "VIC: 24 rows draws the top four lines of the window as border");
 		}
 
@@ -733,14 +771,14 @@ namespace
 			io(m, 0xD015) = 0x01;
 			io(m, 0xD000) = 10;
 			io(m, 0xD001) = 60; // X 10: under the left border
-			m._state->RAM[0x07F8] = 0x20;
-			m._state->RAM[0x0800] = 0xFF;
-			m._state->RAM[0x0801] = 0xFF;
+			state(m).RAM[0x07F8] = 0x20;
+			state(m).RAM[0x0800] = 0xFF;
+			state(m).RAM[0x0801] = 0xFF;
 			io(m, 0xD027) = 2;
-			vic_render_scanline(m._state, 61);
-			const auto* fb = m.framebuffer();
+			draw_through(m, 61);
+			const auto fb = m.framebuffer();
 			const int y = 60 - 50 + BY;
-			tests.check(fb[y * W + 10 - 24 + BX + 2] == vic_palette[14] && fb[y * W + BX + 1] == vic_palette[2],
+			tests.check(fb[y * W + 10 - 24 + BX + 2] == palette[14] && fb[y * W + BX + 1] == palette[2],
 			            "VIC: the side border hides the part of a sprite under it");
 		}
 
@@ -752,14 +790,14 @@ namespace
 			io(m, 0xD000) = 0xF0;
 			io(m, 0xD010) = 0x01;
 			io(m, 0xD001) = 60; // X $1F0
-			m._state->RAM[0x07F8] = 0x20;
-			m._state->RAM[0x0800] = 0x80;
+			state(m).RAM[0x07F8] = 0x20;
+			state(m).RAM[0x0800] = 0x80;
 			io(m, 0xD027) = 2;
 			io(m, 0xD016) = 0x08;
 			// Open the left border's colour to tell the sprite from it: it is drawn
 			// over by the border, so look at the collision buffer instead.
-			vic_render_scanline(m._state, 61);
-			tests.check(m._state->sprite_collision[0] == 0, "VIC: a sprite at X $1F0 is drawn at the left edge");
+			draw_through(m, 61);
+			tests.check(state(m).sprite_collision[0] == 0, "VIC: a sprite at X $1F0 is drawn at the left edge");
 		}
 
 		// --- Invalid modes draw black graphics ---
@@ -768,9 +806,9 @@ namespace
 			setup_text(m);
 			io(m, 0xD011) = 0x5B; // ECM on
 			io(m, 0xD016) = 0x18; // and MCM: invalid
-			vic_render_scanline(m._state, 51);
-			const auto* fb = m.framebuffer();
-			tests.check(fb[BY * W + BX + 100] == vic_palette[0] && fb[BY * W + 4] == vic_palette[14],
+			draw_through(m, 51);
+			const auto fb = m.framebuffer();
+			tests.check(fb[BY * W + BX + 100] == palette[0] && fb[BY * W + 4] == palette[14],
 			            "VIC: an invalid mode draws the window black");
 		}
 
@@ -781,13 +819,13 @@ namespace
 			io(m, 0xD015) = 0x01;
 			io(m, 0xD000) = 100;
 			io(m, 0xD001) = 60;
-			m._state->RAM[0x07F8] = 0x40; // $1000
+			state(m).RAM[0x07F8] = 0x40; // $1000
 			io(m, 0xD027) = 2;
-			vic_render_scanline(m._state, 61);
-			const auto* fb = m.framebuffer();
+			draw_through(m, 61);
+			const auto fb = m.framebuffer();
 			const int y = 60 - 50 + BY, sx = 100 - 24 + BX;
 			// The first byte of the ROM is the top of '@': %00111100.
-			tests.check(fb[y * W + sx + 1] != vic_palette[2] && fb[y * W + sx + 2] == vic_palette[2],
+			tests.check(fb[y * W + sx + 1] != palette[2] && fb[y * W + sx + 2] == palette[2],
 			            "VIC: a sprite fetched from $1000 in bank 0 reads the character ROM");
 		}
 
@@ -796,19 +834,19 @@ namespace
 			const auto cpu_cycles_in_frame = [](const uint8_t d011, const uint8_t sprites)
 			{
 				machine m;
-				m._state->raw_ram = true;
-				m._state->RAM[0x0200] = 0xE8; // INX
-				m._state->RAM[0x0201] = 0x4C; // JMP $0200
-				m._state->RAM[0x0202] = 0x00;
-				m._state->RAM[0x0203] = 0x02;
-				m._state->cpu.pc = 0x0200;
+				state(m).raw_ram = true;
+				state(m).RAM[0x0200] = 0xE8; // INX
+				state(m).RAM[0x0201] = 0x4C; // JMP $0200
+				state(m).RAM[0x0202] = 0x00;
+				state(m).RAM[0x0203] = 0x02;
+				state(m).cpu.pc = 0x0200;
 				io(m, 0xD011) = d011;
 				io(m, 0xD015) = sprites;
 				for (int s = 0; s < 8; ++s) io(m, static_cast<uint16_t>(0xD001 + s * 2)) = 100;
 				m.exec(pal_cycles_per_frame * 2); // a frame to latch DEN on raster $30
-				const int64_t before = m._state->instruction_count;
+				const int64_t before = state(m).instruction_count;
 				m.exec(pal_cycles_per_frame);
-				return (m._state->instruction_count - before) * 5 / 2; // INX + JMP = 5 cycles per pair
+				return (state(m).instruction_count - before) * 5 / 2; // INX + JMP = 5 cycles per pair
 			};
 			const auto blank = cpu_cycles_in_frame(0x0B, 0);
 			const auto text = cpu_cycles_in_frame(0x1B, 0);
@@ -816,8 +854,249 @@ namespace
 			std::cout << "  CPU cycles a frame: blank " << blank << ", text " << text << ", 8 sprites " << sprites
 					  << '\n';
 			tests.check(blank - text > 950 && blank - text < 1050, "VIC: 25 bad lines take about 1000 cycles a frame");
-			tests.check(blank - sprites > 21 * 20 && blank - sprites < 21 * 24,
-			            "VIC: eight sprites take 22 cycles a line");
+			// Sprites 0-2 are fetched at the end of a line and 3-7 at the start of the
+			// next, back to back, so BA falls once, three cycles before sprite 0's.
+			tests.check(blank - sprites > 21 * 18 && blank - sprites < 21 * 20,
+			            "VIC: eight sprites take 19 cycles a line");
+		}
+
+		// --- A sprite's DMA starts on the line its Y names, and only there ---
+		{
+			machine m;
+			auto& s = state(m);
+			const auto move_sprites = [&](const uint8_t y)
+			{
+				for (int i = 0; i < 8; ++i) io(m, static_cast<uint16_t>(0xD001 + i * 2)) = y;
+			};
+			const auto lines = [&](const int count)
+			{
+				int32_t stolen = 0;
+				for (int i = 0; i < count; ++i) stolen += s.tick_vic(63);
+				return stolen;
+			};
+			io(m, 0xD015) = 0xFF;
+			move_sprites(250);
+			lines(120);
+			move_sprites(110); // up, to a line already passed, as Commando's multiplexer does
+			const int32_t passed = lines(20);
+			move_sprites(150); // and down, to one still to come
+			const int32_t coming = lines(40);
+			io(m, 0xD017) = 0xFF; // expanded: each row is fetched for two lines
+			move_sprites(200);
+			const int32_t expanded = lines(80);
+			tests.check(passed == 0, "VIC: sprites moved to a line already passed take no cycles until the next frame");
+			tests.check(coming == 21 * 19 && expanded == 42 * 19,
+			            "VIC: a sprite's DMA runs from the line its Y names for 21 lines, or 42 expanded");
+		}
+
+		// --- A Y-expanded sprite shows each row on two lines ---
+		{
+			machine m;
+			setup_text(m);
+			io(m, 0xD015) = 0x01;
+			io(m, 0xD017) = 0x01;
+			io(m, 0xD000) = 100;
+			io(m, 0xD001) = 60;
+			io(m, 0xD027) = 2;
+			state(m).RAM[0x07F8] = 0x20;
+			for (int row = 0; row < 21; ++row) state(m).RAM[0x0800 + row * 3] = row == 1 ? 0x40 : 0x80;
+			draw_through(m, 105);
+			const auto fb = m.framebuffer();
+			const auto lit = [&](const int line, const int dx)
+			{
+				return fb[(line - 15) * W + 100 - 24 + BX + dx] == palette[2];
+			};
+			tests.check(lit(61, 0) && lit(62, 0) && lit(63, 1) && lit(64, 1) && lit(65, 0) && lit(102, 0) &&
+			                !lit(103, 0),
+			            "VIC: a Y-expanded sprite shows each of its 21 rows on two lines");
+		}
+
+		// --- The rows are the bad lines' doing, not the YSCROLL of the line drawn ---
+		{
+			// River Raid's playfield has YSCROLL k and its panel, from raster 212, 3.
+			// The panel's first bad line, 219, fetches the row after the playfield's
+			// last: row 21 after 21 bad lines from raster 48, row 20 after 20 from 55.
+			const auto row_on_219 = [&](const uint8_t yscroll)
+			{
+				machine m;
+				setup_text(m);
+				io(m, 0xD011) = static_cast<uint8_t>(0x18 | yscroll);
+				for (int i = 0; i < 8; ++i) state(m).RAM[0x2000 + 8 + i] = 0xFF;
+				for (int cell = 0; cell < 1000; ++cell)
+				{
+					state(m).RAM[0x0400 + cell] = 1;
+					io(m, static_cast<uint16_t>(0xD800 + cell)) = static_cast<uint8_t>((cell / 40) & 0x0F);
+				}
+				draw_through(m, 211);
+				io(m, 0xD011) = 0x1B;
+				while (state(m).vic.raster_line <= 219) state(m).tick_vic(63);
+				const uint32_t pixel = m.framebuffer()[(219 - 15) * W + BX + 8];
+				for (int colour = 0; colour < 16; ++colour)
+					if (pixel == palette[colour]) return colour;
+				return -1;
+			};
+			tests.check(row_on_219(0) == (21 & 0x0F) && row_on_219(7) == (20 & 0x0F),
+			            "VIC: a YSCROLL change mid-frame leaves the rows below where the bad lines put them");
+		}
+
+		// --- A line in idle state draws the byte at $3FFF ---
+		{
+			machine m;
+			setup_text(m);
+			io(m, 0xD011) = 0x1F; // YSCROLL 7: the first bad line is 55, so 51-54 idle
+			state(m).RAM[0x3FFF] = 0x80;
+			draw_through(m, 52);
+			const auto fb = m.framebuffer();
+			tests.check(fb[(52 - 15) * W + BX] == palette[0] && fb[(52 - 15) * W + BX + 1] == palette[6],
+			            "VIC: a line in idle state draws the byte at $3FFF in black");
+		}
+
+		// --- A row draws the cells its bad line fetched ---
+		{
+			machine m;
+			setup_text(m);
+			state(m).RAM[0x0400] = 1;
+			for (int i = 0; i < 8; ++i) state(m).RAM[0x2000 + 8 + i] = 0xFF;
+			io(m, 0xD800) = 1;
+			draw_through(m, 52);
+			state(m).RAM[0x0400] = 0; // changed after raster 51 fetched it
+			state(m).tick_vic(63);
+			tests.check(m.framebuffer()[(53 - 15) * W + BX] == palette[1],
+			            "VIC: a row draws the cells its bad line fetched until the next one");
+		}
+
+		// --- A write lands where in the line the CPU makes it ---
+		{
+			// The background set in the first half of raster 100 shows on it, and set
+			// in the second half - as River Raid's raster interrupts switch character
+			// sets - from raster 101.
+			const auto background_on = [&](const int nops)
+			{
+				machine m;
+				setup_text(m);
+				auto& s = state(m);
+				std::vector<uint8_t> program(static_cast<size_t>(nops), 0xEA);
+				const auto end = static_cast<uint16_t>(0x0200 + nops + 5);
+				const uint8_t store[] = {0xA9, 0x02, 0x8D, 0x21, 0xD0, 0x4C}; // LDA #2: STA $D021: JMP to itself
+				program.insert(program.end(), std::begin(store), std::end(store));
+				program.push_back(static_cast<uint8_t>(end & 0xFF));
+				program.push_back(static_cast<uint8_t>(end >> 8));
+				std::copy(program.begin(), program.end(), s.RAM + 0x0200);
+				s.cpu.pc = 0x0200;
+				s.render_enabled = true;
+				s.vic.raster_line = 100;
+				m.exec(63 * 2);
+				const auto fb = m.framebuffer();
+				return std::pair{fb[(100 - 15) * W + BX + 4], fb[(101 - 15) * W + BX + 4]};
+			};
+			const auto early = background_on(5); // written in cycle 15
+			const auto late = background_on(23); // in cycle 51
+			tests.check(early.first == palette[2] && late.first == palette[6] && late.second == palette[2],
+			            "VIC: a register written after the middle of a line shows from the next");
+		}
+
+		// --- The raster compare written with the line the raster is on ---
+		{
+			machine m;
+			auto& s = state(m);
+			s.write_vic(0xD012, 0xFF);
+			s.write_vic(0xD01A, 0x01);
+			for (int i = 0; i < 100; ++i) s.tick_vic(63);
+			s.write_vic(0xD019, 0x0F);
+			s.write_vic(0xD012, 100);
+			const bool raised = (s.vic.irq_status & 0x81) == 0x81;
+			s.write_vic(0xD019, 0x0F);
+			s.write_vic(0xD012, 100);
+			tests.check(raised && (s.vic.irq_status & 0x01) == 0,
+			            "VIC: writing $D012 with the current line raises the raster interrupt, once a line");
+		}
+
+		// --- $D012 is read in the instruction's last cycle ---
+		{
+			machine m;
+			auto& s = state(m);
+			const uint8_t program[] = {0xAD, 0x12, 0xD0, 0x85, 0x02, 0x4C, 0x05, 0x02}; // LDA $D012: STA $02
+			std::copy(std::begin(program), std::end(program), s.RAM + 0x0200);
+			s.cpu.pc = 0x0200;
+			s.vic.raster_line = 100;
+			s.vic.line_cycle = 61;
+			m.exec(10);
+			tests.check(s.RAM[0x02] == 101, "VIC: $D012 read across the end of a line reads the next");
+		}
+
+		// --- A frame at a time is one whole picture ---
+		{
+			// The background changes as each frame begins, and the first run stops
+			// partway down a frame, as a host's boot leaves it. Runs of
+			// pal_cycles_per_frame would stop there each frame, and later, the frame
+			// before showing below; exec_frame runs to raster line 0.
+			machine m;
+			setup_text(m);
+			auto& s = state(m);
+			const uint8_t program[] = {
+				0xAD, 0x12, 0xD0, // LDA $D012
+				0xD0, 0xFB,       // BNE: wait for line 0 or 256
+				0x2C, 0x11, 0xD0, // BIT $D011
+				0x30, 0xF6,       // BMI: not 256
+				0xEE, 0x21, 0xD0, // INC $D021
+				0xAD, 0x12, 0xD0, // LDA $D012
+				0xF0, 0xFB,       // BEQ: wait for line 0 to pass
+				0x4C, 0x00, 0x02, // JMP $0200
+			};
+			std::copy(std::begin(program), std::end(program), s.RAM + 0x0200);
+			s.cpu.pc = 0x0200;
+			m.set_render_enabled(true);
+			m.exec(3'000'000);
+			bool whole = true;
+			for (int frame = 0; frame < 100; ++frame)
+			{
+				m.exec_frame();
+				const auto fb = m.framebuffer();
+				for (int y = BY; y < BY + 200; ++y) whole = whole && fb[y * W + BX] == fb[BY * W + BX];
+				whole = whole && s.vic.raster_line == 0;
+			}
+			tests.check(whole, "VIC: exec_frame runs to raster line 0, its picture one whole frame");
+		}
+
+		// --- Each sprite fetches its pointer in its own cycles ---
+		{
+			// River Raid moves the video matrix for its panel as a line ends. The
+			// store, which BA stops for the sprites' fetches, lands as the next line
+			// begins: after sprites 0 and 2 fetched their rows from the old matrix,
+			// before sprite 6 fetches from the new.
+			machine m;
+			setup_text(m);
+			auto& s = state(m);
+			io(m, 0xD015) = 0x45;
+			for (const int sprite : {0, 2, 6})
+			{
+				io(m, static_cast<uint16_t>(0xD000 + sprite * 2)) = static_cast<uint8_t>(60 + sprite * 30);
+				io(m, static_cast<uint16_t>(0xD001 + sprite * 2)) = 100;
+				io(m, static_cast<uint16_t>(0xD027 + sprite)) = 2;
+				s.RAM[0x07F8 + sprite] = 0x20; // a solid row at $0800, in the matrix at $0400
+				s.RAM[0x0FF8 + sprite] = 0x21; // a blank one at $0840, in the matrix at $0C00
+			}
+			std::fill_n(s.RAM + 0x0800, 3, uint8_t{0xFF});
+			// LDA #$38, 24 NOPs and BIT $02 bring STA $D018 to cycle 53; then JMP to itself.
+			std::vector<uint8_t> program = {0xA9, 0x38};
+			program.insert(program.end(), 24, 0xEA);
+			const uint8_t store[] = {0x24, 0x02, 0x8D, 0x18, 0xD0, 0x4C};
+			program.insert(program.end(), std::begin(store), std::end(store));
+			const auto end = static_cast<uint16_t>(0x0200 + program.size() - 1);
+			program.push_back(static_cast<uint8_t>(end & 0xFF));
+			program.push_back(static_cast<uint8_t>(end >> 8));
+			std::copy(program.begin(), program.end(), s.RAM + 0x0200);
+			s.cpu.pc = 0x0200;
+			s.render_enabled = true;
+			s.vic.raster_line = 100;
+			m.exec(63 * 2);
+			const auto fb = m.framebuffer();
+			const auto drawn = [&](const int sprite)
+			{
+				return fb[(101 - 15) * W + 60 + sprite * 30 - 24 + BX] == palette[2];
+			};
+			tests.check(drawn(0) && drawn(2) && !drawn(6),
+			            "VIC: sprites 0-2 fetch their pointers as a line ends and 3-7 as the next begins");
 		}
 	}
 
@@ -830,37 +1109,37 @@ namespace
 		// Start Timer A from a known latch in continuous mode.
 		auto arm_timer_a = [](machine& m, uint16_t latch, uint8_t cra)
 		{
-			m._state->cia1 = cia_chip{};
-			m._state->irq_pending = false;
-			m._state->write_cia1(0xDC04, static_cast<uint8_t>(latch & 0xFF));
-			m._state->write_cia1(0xDC05, static_cast<uint8_t>(latch >> 8)); // loads counter (timer stopped)
-			m._state->write_cia1(0xDC0E, cra);
+			state(m).cia1 = cia_chip{};
+			state(m).irq_pending = false;
+			state(m).write_cia1(0xDC04, static_cast<uint8_t>(latch & 0xFF));
+			state(m).write_cia1(0xDC05, static_cast<uint8_t>(latch >> 8)); // loads counter (timer stopped)
+			state(m).write_cia1(0xDC0E, cra);
 		};
 
 		// --- Counting down ---
 		{
 			machine m;
 			arm_timer_a(m, 100, 0x01);
-			m._state->tick_cia(m._state->cia1, 40, false);
-			tests.check(m._state->read_cia1(0xDC04) == 60, "CIA: Timer A counts down with the system clock");
+			state(m).tick_cia(state(m).cia1, 40, false);
+			tests.check(state(m).read_cia1(0xDC04) == 60, "CIA: Timer A counts down with the system clock");
 		}
 
 		// --- Underflow reloads from the latch and sets the ICR flag ---
 		{
 			machine m;
 			arm_timer_a(m, 10, 0x01);
-			m._state->tick_cia(m._state->cia1, 11, false); // 10 - 11 underflows, +latch = 9
-			tests.check(m._state->read_cia1(0xDC04) == 9, "CIA: Timer A reloads from the latch after underflow");
-			tests.check((m._state->cia1.icr_data & 0x01) != 0, "CIA: Timer A underflow sets ICR bit 0");
+			state(m).tick_cia(state(m).cia1, 11, false); // 10 - 11 underflows, +latch = 9
+			tests.check(state(m).read_cia1(0xDC04) == 9, "CIA: Timer A reloads from the latch after underflow");
+			tests.check((state(m).cia1.icr_data & 0x01) != 0, "CIA: Timer A underflow sets ICR bit 0");
 		}
 
 		// --- Reading the ICR returns the flags and clears them ---
 		{
 			machine m;
 			arm_timer_a(m, 10, 0x01);
-			m._state->tick_cia(m._state->cia1, 11, false);
-			const uint8_t first = m._state->read_cia1(0xDC0D);
-			const uint8_t second = m._state->read_cia1(0xDC0D);
+			state(m).tick_cia(state(m).cia1, 11, false);
+			const uint8_t first = state(m).read_cia1(0xDC0D);
+			const uint8_t second = state(m).read_cia1(0xDC0D);
 			tests.check((first & 0x01) != 0, "CIA: reading $DC0D reports the Timer A flag");
 			tests.check(second == 0x00, "CIA: reading $DC0D clears the pending flags");
 		}
@@ -869,61 +1148,61 @@ namespace
 		{
 			machine m;
 			arm_timer_a(m, 5, 0x09); // bit3 = one-shot, bit0 = start
-			m._state->tick_cia(m._state->cia1, 5, false);
-			tests.check(!m._state->cia1.timer_a_running, "CIA: one-shot Timer A stops after underflow");
-			tests.check((m._state->cia1.cra & 0x01) == 0, "CIA: one-shot clears the start bit in $DC0E");
+			state(m).tick_cia(state(m).cia1, 5, false);
+			tests.check(!state(m).cia1.timer_a_running, "CIA: one-shot Timer A stops after underflow");
+			tests.check((state(m).cia1.cra & 0x01) == 0, "CIA: one-shot clears the start bit in $DC0E");
 		}
 
 		// --- Continuous mode keeps running across an underflow ---
 		{
 			machine m;
 			arm_timer_a(m, 5, 0x01);
-			m._state->tick_cia(m._state->cia1, 6, false);
-			tests.check(m._state->cia1.timer_a_running, "CIA: continuous Timer A keeps running after underflow");
+			state(m).tick_cia(state(m).cia1, 6, false);
+			tests.check(state(m).cia1.timer_a_running, "CIA: continuous Timer A keeps running after underflow");
 		}
 
 		// --- Force-load (bit 4) reloads the counter from the latch immediately ---
 		{
 			machine m;
 			arm_timer_a(m, 100, 0x01);
-			m._state->tick_cia(m._state->cia1, 40, false); // counter now 60
-			m._state->write_cia1(0xDC0E, 0x11);            // start + force-load
-			tests.check(m._state->read_cia1(0xDC04) == 100, "CIA: writing $DC0E bit 4 force-loads the latch");
+			state(m).tick_cia(state(m).cia1, 40, false); // counter now 60
+			state(m).write_cia1(0xDC0E, 0x11);           // start + force-load
+			tests.check(state(m).read_cia1(0xDC04) == 100, "CIA: writing $DC0E bit 4 force-loads the latch");
 		}
 
 		// --- Interrupt masking: enabled underflow raises the IRQ line ---
 		{
 			machine m;
 			arm_timer_a(m, 5, 0x01);
-			m._state->write_cia1(0xDC0D, 0x81); // set-mask + Timer A enable
-			m._state->tick_cia(m._state->cia1, 6, false);
-			tests.check((m._state->cia1.icr_data & 0x80) != 0, "CIA: enabled Timer A underflow sets ICR bit 7");
-			tests.check(m._state->irq_pending, "CIA: enabled Timer A underflow raises the CPU IRQ line");
+			state(m).write_cia1(0xDC0D, 0x81); // set-mask + Timer A enable
+			state(m).tick_cia(state(m).cia1, 6, false);
+			tests.check((state(m).cia1.icr_data & 0x80) != 0, "CIA: enabled Timer A underflow sets ICR bit 7");
+			tests.check(state(m).irq_pending, "CIA: enabled Timer A underflow raises the CPU IRQ line");
 		}
 
 		// --- Interrupt masking: a disabled timer flags but does not interrupt ---
 		{
 			machine m;
 			arm_timer_a(m, 5, 0x01); // interrupts left disabled
-			m._state->tick_cia(m._state->cia1, 6, false);
-			tests.check((m._state->cia1.icr_data & 0x01) != 0, "CIA: disabled Timer A still latches its flag");
-			tests.check((m._state->cia1.icr_data & 0x80) == 0 && !m._state->irq_pending,
+			state(m).tick_cia(state(m).cia1, 6, false);
+			tests.check((state(m).cia1.icr_data & 0x01) != 0, "CIA: disabled Timer A still latches its flag");
+			tests.check((state(m).cia1.icr_data & 0x80) == 0 && !state(m).irq_pending,
 			            "CIA: disabled Timer A does not interrupt");
 		}
 
 		// --- Timer B cascade: CRB bits 5-6 = 01 counts Timer A underflows ---
 		{
 			machine m;
-			m._state->cia1 = cia_chip{};
-			m._state->irq_pending = false;
-			m._state->write_cia1(0xDC06, 2);
-			m._state->write_cia1(0xDC07, 0); // Timer B latch = 2
-			m._state->write_cia1(0xDC04, 2);
-			m._state->write_cia1(0xDC05, 0);    // Timer A latch = 2
-			m._state->write_cia1(0xDC0F, 0x41); // Timer B: count Timer A underflows + start
-			m._state->write_cia1(0xDC0E, 0x01); // Timer A: start
-			for (int i = 0; i < 3; ++i) m._state->tick_cia(m._state->cia1, 2, false); // 3 Timer A underflows
-			tests.check((m._state->cia1.icr_data & 0x02) != 0,
+			state(m).cia1 = cia_chip{};
+			state(m).irq_pending = false;
+			state(m).write_cia1(0xDC06, 2);
+			state(m).write_cia1(0xDC07, 0); // Timer B latch = 2
+			state(m).write_cia1(0xDC04, 2);
+			state(m).write_cia1(0xDC05, 0);    // Timer A latch = 2
+			state(m).write_cia1(0xDC0F, 0x41); // Timer B: count Timer A underflows + start
+			state(m).write_cia1(0xDC0E, 0x01); // Timer A: start
+			for (int i = 0; i < 3; ++i) state(m).tick_cia(state(m).cia1, 2, false); // 3 Timer A underflows
+			tests.check((state(m).cia1.icr_data & 0x02) != 0,
 			            "CIA: Timer B underflows after counting Timer A underflows");
 		}
 
@@ -931,14 +1210,14 @@ namespace
 		{
 			machine m;
 			arm_timer_a(m, 100, 0x21);
-			m._state->tick_cia(m._state->cia1, 40, false);
-			tests.check(m._state->read_cia1(0xDC04) == 100, "CIA: Timer A counting CNT stands still");
+			state(m).tick_cia(state(m).cia1, 40, false);
+			tests.check(state(m).read_cia1(0xDC04) == 100, "CIA: Timer A counting CNT stands still");
 		}
 
 		// --- Time of day: stopped from reset, started by writing the tenths ---
 		{
 			machine m;
-			auto& s = *m._state;
+			auto& s = state(m);
 			s.write_cia1(0xDC0E, 0x80); // 50 Hz mains
 			s.write_cia1(0xDC0B, 0x11); // 11 o'clock: stops the clock
 			s.write_cia1(0xDC0A, 0x59);
@@ -960,7 +1239,7 @@ namespace
 		// --- Time of day: the alarm interrupts ---
 		{
 			machine m;
-			auto& s = *m._state;
+			auto& s = state(m);
 			s.write_cia1(0xDC0E, 0x80);
 			s.write_cia1(0xDC0F, 0x80); // writes set the alarm
 			s.write_cia1(0xDC0B, 0x01);
@@ -1040,15 +1319,15 @@ namespace
 	                                 const size_t count)
 	{
 		machine m;
-		m._state->raw_ram = true;
-		m._state->RAM[0x0200] = 0x4C; // JMP $0200
-		m._state->RAM[0x0201] = 0x00;
-		m._state->RAM[0x0202] = 0x02;
-		m._state->cpu.pc = 0x0200;
+		state(m).raw_ram = true;
+		state(m).RAM[0x0200] = 0x4C; // JMP $0200
+		state(m).RAM[0x0201] = 0x00;
+		state(m).RAM[0x0202] = 0x02;
+		state(m).cpu.pc = 0x0200;
 		m.set_sid_model(model);
 		m.set_audio_enabled(true);
 
-		auto& sid = m._state->sid;
+		auto& sid = state(m).sid;
 		sid.write_now(0x15, static_cast<uint8_t>(cutoff & 0x07));
 		sid.write_now(0x16, static_cast<uint8_t>(cutoff >> 3));
 		sid.write_now(0x17, res_filt);
@@ -1067,7 +1346,7 @@ namespace
 		while (out.size() < settle + count)
 		{
 			m.exec(pal_cycles_per_frame);
-			const int n = m.generate_audio(buffer, 4096);
+			const auto n = m.generate_audio(buffer);
 			out.insert(out.end(), buffer, buffer + n);
 		}
 		out.erase(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(settle));
@@ -1086,7 +1365,7 @@ namespace
 	// triangle on voice 1, and play counts its calls at $C000.
 	std::vector<uint8_t> make_test_psid(const bool ntsc, const bool cia_timed)
 	{
-		const double clock = ntsc ? sid_clock_ntsc : sid_clock_pal;
+		const double clock = ntsc ? ntsc_clock_hz : pal_clock_hz;
 		const auto freq = static_cast<uint16_t>(std::lround(1000.0 * 16777216.0 / clock));
 
 		std::vector<uint8_t> file(0x7C, 0);
@@ -1137,7 +1416,7 @@ namespace
 		// what the resampler adds between them.
 		{
 			constexpr uint16_t frequency = 0x8000; // 512 cycles: 1924 Hz
-			const double f0 = frequency * static_cast<double>(sid_clock_pal) / 16777216.0;
+			const double f0 = frequency * static_cast<double>(pal_clock_hz) / 16777216.0;
 			const auto power = power_spectrum(render_voice(sid_model::mos8580, frequency, 0x21, 0x00, 0x0F, 0, n));
 			double harmonic = 0, other = 0;
 			for (size_t bin = static_cast<size_t>(100 / bin_hz); bin < static_cast<size_t>(19000 / bin_hz); ++bin)
@@ -1192,9 +1471,9 @@ namespace
 		{
 			const auto image = make_test_psid(ntsc, false);
 			machine m;
-			const bool loaded = m.load_sid(image.data(), image.size());
-			const double clock = ntsc ? sid_clock_ntsc : sid_clock_pal;
-			const uint8_t calls_before = m._state->RAM[0xC000];
+			const bool loaded = m.load_sid(image).has_value();
+			const double clock = ntsc ? ntsc_clock_hz : pal_clock_hz;
+			const uint8_t calls_before = state(m).RAM[0xC000];
 			std::vector<double> pcm;
 			int16_t buffer[4096];
 			int64_t cycles = 0;
@@ -1202,10 +1481,10 @@ namespace
 			{
 				m.exec(pal_cycles_per_frame);
 				cycles += pal_cycles_per_frame;
-				const int got = m.generate_audio(buffer, 4096);
+				const auto got = m.generate_audio(buffer);
 				pcm.insert(pcm.end(), buffer, buffer + got);
 			}
-			const int calls = static_cast<uint8_t>(m._state->RAM[0xC000] - calls_before);
+			const int calls = static_cast<uint8_t>(state(m).RAM[0xC000] - calls_before);
 
 			// Zero crossings over the second half: twice the tone's frequency.
 			int crossings = 0;
@@ -1230,7 +1509,7 @@ namespace
 	{
 		const auto bytes = read_file(path);
 		machine m;
-		if (!m.load_sid(bytes.data(), bytes.size(), song))
+		if (!m.load_sid(bytes, song))
 		{
 			std::cerr << "Not a SID tune: " << path.string() << '\n';
 			return 2;
@@ -1243,7 +1522,7 @@ namespace
 		while (pcm.size() < wanted)
 		{
 			m.exec(pal_cycles_per_frame);
-			const int got = m.generate_audio(buffer, 4096);
+			const auto got = m.generate_audio(buffer);
 			pcm.insert(pcm.end(), buffer, buffer + got);
 		}
 		pcm.resize(wanted);
@@ -1287,7 +1566,7 @@ namespace
 
 	void print_screen(const machine& c64)
 	{
-		const auto* screen = c64._state->RAM + text_video_mem_offset;
+		const auto* screen = state(c64).RAM + text_video_mem_offset;
 		std::cout << "+" << std::string(40, '-') << "+\n";
 		for (int row = 0; row < 25; ++row)
 		{
@@ -1304,7 +1583,7 @@ namespace
 	{
 		const auto bytes = read_file(path);
 		machine m;
-		if (!m.insert_disk(bytes.data(), bytes.size()))
+		if (!m.insert_disk(bytes))
 		{
 			std::cerr << "Not a recognised disk image: " << path.string() << '\n';
 			return 2;
@@ -1338,26 +1617,26 @@ namespace
 		}
 
 		machine m;
-		m._state->raw_ram = true;
-		std::fill(std::begin(m._state->RAM), std::end(m._state->RAM), static_cast<uint8_t>(0));
+		state(m).raw_ram = true;
+		std::fill(std::begin(state(m).RAM), std::end(state(m).RAM), static_cast<uint8_t>(0));
 		const size_t room = machine_state::RAM_SIZE - load;
 		const size_t count = std::min(bytes.size(), room);
-		std::copy_n(bytes.begin(), count, m._state->RAM + load);
+		std::copy_n(bytes.begin(), count, state(m).RAM + load);
 
-		m._state->cpu.pc = start;
-		m._state->cpu.sp = 0xFD;
-		m._state->cpu.a = m._state->cpu.x = m._state->cpu.y = 0;
-		m._state->cpu.status = FLAG_CONSTANT | FLAG_INTERRUPT;
+		state(m).cpu.pc = start;
+		state(m).cpu.sp = 0xFD;
+		state(m).cpu.a = state(m).cpu.x = state(m).cpu.y = 0;
+		state(m).cpu.status = FLAG_CONSTANT | FLAG_INTERRUPT;
 
 		constexpr long long instruction_cap = 200'000'000;
 		for (long long i = 0; i < instruction_cap; ++i)
 		{
-			const uint16_t before = m._state->cpu.pc;
+			const uint16_t before = state(m).cpu.pc;
 			m.exec(1);
-			if (m._state->cpu.pc == before)
+			if (state(m).cpu.pc == before)
 			{
-				std::cout << "Trapped at $" << std::hex << before << std::dec << " after "
-						  << m._state->instruction_count << " instructions.\n";
+				std::cout << "Trapped at $" << std::hex << before << std::dec << " after " << state(m).instruction_count
+						  << " instructions.\n";
 				if (has_expected)
 				{
 					const bool ok = before == expected;
@@ -1367,7 +1646,7 @@ namespace
 				return 0;
 			}
 		}
-		std::cout << "No trap after " << instruction_cap << " instructions (PC=$" << std::hex << m._state->cpu.pc
+		std::cout << "No trap after " << instruction_cap << " instructions (PC=$" << std::hex << state(m).cpu.pc
 				  << std::dec << ")\n";
 		return 1;
 	}
@@ -1386,7 +1665,7 @@ namespace
 		machine m;
 		for (int c = 0; c < 60 && !screen_contains(m, "READY."); ++c) m.exec(execution_step);
 		m.exec(3'000'000);
-		if (!m.load_prg(bytes.data(), bytes.size()))
+		if (!m.load_prg(bytes))
 		{
 			std::cerr << "Not a valid PRG.\n";
 			return 2;
@@ -1412,27 +1691,26 @@ namespace
 		bool started = false;
 		if (ext == ".crt")
 		{
-			started = m.load_crt(bytes.data(), bytes.size());
+			started = m.load_crt(bytes).has_value();
 		}
 		else if (ext == ".t64")
 		{
-			std::vector<uint8_t> prg;
-			started = read_tape_file(bytes.data(), bytes.size(), name.empty() ? "*" : name, prg) &&
-			          m.autostart_prg(prg.data(), prg.size());
+			const auto prg = read_tape_file(bytes, to_petscii(name));
+			started = prg && m.autostart_prg(*prg);
 		}
-		else if (disk_directory dir; read_disk_directory(bytes.data(), bytes.size(), dir))
+		else if (const auto dir = read_disk_directory(bytes))
 		{
-			for (const auto& entry : dir.entries)
+			for (const auto& entry : dir->entries)
 			{
-				const bool wanted = name.empty() ? entry.type == "PRG" : entry.filename.starts_with(name);
+				const bool wanted = name.empty() ? (entry.type & 0x07) == 2 : entry.filename.starts_with(name);
 				if (!wanted) continue;
-				started = m.autostart_disk(bytes.data(), bytes.size(), entry.raw_name.data(), entry.raw_name.size());
+				started = m.autostart_disk(bytes, entry.name).has_value();
 				break;
 			}
 		}
 		else
 		{
-			started = m.autostart_prg(bytes.data(), bytes.size());
+			started = m.autostart_prg(bytes).has_value();
 		}
 		if (!started)
 		{
@@ -1444,7 +1722,7 @@ namespace
 		while (m.autostarting() && frames++ < 1000) m.exec(pal_cycles_per_frame);
 		for (int frame = 0; frame < static_cast<int>(seconds * 50); ++frame) m.exec(pal_cycles_per_frame);
 
-		constexpr int w = machine::framebuffer_width(), h = machine::framebuffer_height();
+		constexpr int w = frame_width, h = frame_height;
 		std::ofstream file(out, std::ios::binary);
 		const auto u32 = [&](const uint32_t v)
 		{
@@ -1469,7 +1747,7 @@ namespace
 		u32(2835);
 		u32(0);
 		u32(0);
-		const auto* pixels = m.framebuffer();
+		const auto pixels = m.framebuffer();
 		for (int y = h - 1; y >= 0; --y)
 			for (int x = 0; x < w; ++x)
 			{
@@ -1478,18 +1756,17 @@ namespace
 				                     static_cast<char>((p >> 16) & 0xFF)};
 				file.write(bgr, 3);
 			}
-		std::cout << "PC $" << std::hex << m._state->cpu.pc << std::dec << " after " << frames
+		std::cout << "PC $" << std::hex << state(m).cpu.pc << std::dec << " after " << frames
 				  << " frames of autostart\n";
-		debug_state state;
-		m.capture_debug(state);
+		const auto state = m.capture_debug();
 		std::printf("A=%02X X=%02X Y=%02X SP=%02X P=%02X  $01=%02X  D011=%02X D016=%02X D018=%02X bank=%04X"
 		            " raster=%d  CIA1 ICR mask %02X CRA %02X  CIA2 mask %02X\n",
 		            state.a, state.x, state.y, state.sp, state.status, state.port, state.ctrl1, state.ctrl2,
 		            state.mem_ptr, state.vic_bank, state.raster, state.cia_mask[0], state.timer_ctrl[0],
 		            state.cia_mask[1]);
-		for (int i = 0; i < state.disasm_count; ++i)
-			std::printf("%s $%04X  %s\n", i == state.current ? ">" : " ", state.disasm[i].address,
-			            state.disasm[i].text);
+		for (int i = 0; i < state.disassembly_count; ++i)
+			std::printf("%s $%04X  %s\n", i == state.current ? ">" : " ", state.disassembly[i].address,
+			            state.disassembly[i].text);
 		print_screen(m);
 		return file ? 0 : 1;
 	}
@@ -1611,6 +1888,9 @@ int main(const int argc, char** argv)
 	// Built-in 6502 assembler validation (encoding, directives, round-trip).
 	run_assembler_tests(tests);
 
+	// The Commodore 64 listing: what a host lists and draws of an image.
+	run_listing_tests(tests);
+
 	machine booted;
 	tests.check(run_until_screen_contains(booted, "READY.", boot_cycle_limit), "boots to READY prompt");
 
@@ -1638,8 +1918,8 @@ int main(const int argc, char** argv)
 		type_line(fk, "10 GET A$:IF A$=\"\" THEN 10");
 		type_line(fk, "20 PRINT ASC(A$)");
 		type_line(fk, "RUN");
-		fk.exec(1'000'000); // process RUN and settle into the GET loop
-		fk.add_char(133);   // F1 -> PETSCII 133
+		fk.exec(1'000'000);                   // process RUN and settle into the GET loop
+		add_char(fk, static_cast<char>(133)); // F1 -> PETSCII 133
 		tests.check(run_until_screen_contains(fk, "133", command_cycle_limit),
 		            "function key F1 reaches a running program");
 	}
@@ -1678,7 +1958,7 @@ int main(const int argc, char** argv)
 		taps.queue_key(1, 7, false);
 		for (int i = 0; i < 25; ++i) taps.exec(frame);
 		tests.check(screen_contains(taps, "LLO\""), "queued key taps shorter than a frame all type");
-		tests.check(std::all_of(std::begin(taps._state->key_matrix), std::end(taps._state->key_matrix),
+		tests.check(std::all_of(std::begin(state(taps).key_matrix), std::end(state(taps).key_matrix),
 		                        [](const uint8_t row) { return row == 0xFF; }),
 		            "queued key taps leave no key held");
 
@@ -1714,6 +1994,52 @@ int main(const int argc, char** argv)
 		            "RUN/STOP+RESTORE warm-starts BASIC");
 	}
 
+	// keyboard.h's keys are where the KERNAL's keyboard tables have them: every
+	// character key_for_character knows, pressed at its key_positions, types itself.
+	{
+		machine typing;
+		tests.check(run_until_screen_contains(typing, "READY.", boot_cycle_limit), "boots for the key-name test");
+		const std::u32string_view typed = U"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-*/=@:;,.\u00A3\u2191\u2190 ";
+		bool named = true;
+		for (const auto c : typed)
+		{
+			const auto k = key_for_character(c);
+			named = named && k.has_value();
+			if (k) tap_keys(typing, {*k});
+		}
+		tests.check(named, "key_for_character names a key for each unshifted character");
+		// The screen codes of @, the pound sign and the two arrows.
+		std::string shown = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-*/=";
+		shown += '\0';
+		shown += ":;,.\x1c\x1e\x1f ";
+		tests.check(screen_contains(typing, shown), "every named character key types itself through the matrix");
+		tests.check(key_for_character(U'q') == key::q && !key_for_character(U'!'),
+		            "a letter is its key in either case, and a shifted character has none of its own");
+	}
+
+	// A key the C64 types with shift held presses the left shift with its own key,
+	// and a running program GETs each key's own code; RUN/STOP breaks into it.
+	{
+		machine get;
+		tests.check(run_until_screen_contains(get, "READY.", boot_cycle_limit), "boots for the key-code test");
+		type_line(get, "10 GET A$:IF A$=\"\" THEN 10");
+		type_line(get, "20 PRINT ASC(A$);:GOTO 10");
+		type_line(get, "RUN");
+		get.exec(1'000'000);
+		for (const key k :
+		     {key::f2, key::f4, key::f6, key::f8, key::cursor_up, key::cursor_left, key::insert, key::f1, key::f3,
+		      key::f5, key::f7, key::cursor_down, key::cursor_right, key::inst_del, key::return_, key::clr_home})
+			tap_keys(get, {k});
+		tap_keys(get, {key::right_shift, key::a});
+		tap_keys(get, {key::ctrl, key::digit_1});
+		tap_keys(get, {key::commodore, key::digit_1});
+		tests.check(screen_contains(get, " 137  138  139  140  145  157  148  133  134  135  136  17  29  20  13  19 "
+		                                 " 193  144  129 "),
+		            "each key reaches a running program as its own code");
+		tap_keys(get, {key::run_stop});
+		tests.check(run_until_screen_contains(get, "BREAK IN", command_cycle_limit), "RUN/STOP breaks into BASIC");
+	}
+
 	// VIC-II frame buffer rendering: boot with rendering on and confirm the
 	// renderer produces a real picture (border around a background screen with
 	// text pixels), not a blank buffer.
@@ -1724,11 +2050,11 @@ int main(const int argc, char** argv)
 		video.exec(60'000); // let a couple of frames of scanlines render
 		tests.check(booted_video, "boots with video rendering enabled");
 
-		const auto* fb = video.framebuffer();
-		const auto width = machine::framebuffer_width();
-		const auto height = machine::framebuffer_height();
-		const auto border = vic_palette[io(video, 0xD020) & 0x0F];
-		const auto background = vic_palette[io(video, 0xD021) & 0x0F];
+		const auto fb = video.framebuffer();
+		const auto width = frame_width;
+		const auto height = frame_height;
+		const auto border = palette[io(video, 0xD020) & 0x0F];
+		const auto background = palette[io(video, 0xD021) & 0x0F];
 
 		constexpr int border_x = (384 - 320) / 2;
 		constexpr int border_y = (272 - 200) / 2;
@@ -1758,10 +2084,10 @@ int main(const int argc, char** argv)
 		machine collide;
 		io(collide, 0xD01E) = 0x03;
 		io(collide, 0xD01F) = 0x81;
-		const auto ss_first = collide._state->ram_read(0xD01E);
-		const auto ss_again = collide._state->ram_read(0xD01E);
-		const auto sb_first = collide._state->ram_read(0xD01F);
-		const auto sb_again = collide._state->ram_read(0xD01F);
+		const auto ss_first = state(collide).ram_read(0xD01E);
+		const auto ss_again = state(collide).ram_read(0xD01E);
+		const auto sb_first = state(collide).ram_read(0xD01F);
+		const auto sb_again = state(collide).ram_read(0xD01F);
 		tests.check(ss_first == 0x03 && ss_again == 0x00, "sprite-sprite collision clears on read");
 		tests.check(sb_first == 0x81 && sb_again == 0x00, "sprite-background collision clears on read");
 	}
@@ -1769,23 +2095,23 @@ int main(const int argc, char** argv)
 	machine prg_machine;
 	tests.check(run_until_screen_contains(prg_machine, "READY.", boot_cycle_limit), "boots before loading PRG");
 	const auto prg = read_file(fixture_folder / "example.prg");
-	const auto loaded = prg_machine.load_prg(prg.data(), prg.size());
+	const bool loaded = prg_machine.load_prg(prg).has_value();
 	tests.check(loaded, "loads example.prg");
 	tests.check(run_until_screen_contains(prg_machine, "HELLO WORLD", command_cycle_limit), "runs example.prg");
 
-	// is_prg is load_prg's own acceptance test, so a host can reject a file before
-	// it resets the machine to load it.
+	// check_prg is load_prg's own acceptance test, so a host can reject a file
+	// before it resets the machine to load it.
 	{
 		const uint8_t address_only[] = {0x01, 0x08};
 		const uint8_t fits_exactly[] = {0xFF, 0xFF, 0x60};
 		const uint8_t runs_past_end[] = {0xFF, 0xFF, 0x60, 0x60};
-		tests.check(machine::is_prg(prg.data(), prg.size()), "is_prg accepts example.prg");
-		tests.check(!machine::is_prg(address_only, sizeof(address_only)), "is_prg rejects a load address with no data");
-		tests.check(machine::is_prg(fits_exactly, sizeof(fits_exactly)) &&
-		                !machine::is_prg(runs_past_end, sizeof(runs_past_end)),
-		            "is_prg rejects only a program that runs past $FFFF");
-		tests.check(!prg_machine.load_prg(runs_past_end, sizeof(runs_past_end)),
-		            "load_prg rejects what is_prg rejects");
+		tests.check(machine::check_prg(prg).has_value(), "check_prg accepts example.prg");
+		tests.check(machine::check_prg(address_only).error() == error::truncated,
+		            "check_prg rejects a load address with no data as truncated");
+		tests.check(machine::check_prg(fits_exactly) && machine::check_prg(runs_past_end).error() == error::malformed,
+		            "check_prg rejects only a program that runs past $FFFF, as malformed");
+		tests.check(prg_machine.load_prg(runs_past_end).error() == error::malformed,
+		            "load_prg rejects what check_prg rejects, for the same reason");
 	}
 
 	for (const auto name : {"gng_bl.crt", "pitfall.crt", "river_raid.crt"})
@@ -1804,7 +2130,7 @@ int main(const int argc, char** argv)
 	{
 		const auto crt = read_file(fixture_folder / name);
 		machine cart_machine;
-		const bool cart_loaded = cart_machine.load_crt(crt.data(), crt.size());
+		const bool cart_loaded = cart_machine.load_crt(crt).has_value();
 		tests.check(cart_loaded, std::string("loads cartridge into machine: ") + name);
 		if (cart_loaded)
 		{
@@ -1814,7 +2140,7 @@ int main(const int argc, char** argv)
 			bool maps = true;
 			for (int i = 0; i < 16; ++i)
 			{
-				if (cart_machine._state->ram_read(static_cast<uint16_t>(load_addr + i)) != rom[i])
+				if (state(cart_machine).ram_read(static_cast<uint16_t>(load_addr + i)) != rom[i])
 				{
 					maps = false;
 					break;
@@ -1829,16 +2155,16 @@ int main(const int argc, char** argv)
 	{
 		const auto crt = read_file(fixture_folder / "pitfall.crt");
 		machine cart_machine;
-		if (cart_machine.load_crt(crt.data(), crt.size()))
+		if (cart_machine.load_crt(crt))
 		{
-			const auto rom_byte = cart_machine._state->ram_read(0x8000);
-			cart_machine._state->ram_write(0x8000, static_cast<uint8_t>(rom_byte ^ 0xFF));
-			cart_machine._state->ram_write(0x0001, 0x34); // all RAM, no BASIC/KERNAL/ROML
-			const auto ram_byte = cart_machine._state->ram_read(0x8000);
-			cart_machine._state->ram_write(0x0001, 0x37);
+			const auto rom_byte = state(cart_machine).ram_read(0x8000);
+			state(cart_machine).ram_write(0x8000, static_cast<uint8_t>(rom_byte ^ 0xFF));
+			state(cart_machine).ram_write(0x0001, 0x34); // all RAM, no BASIC/KERNAL/ROML
+			const auto ram_byte = state(cart_machine).ram_read(0x8000);
+			state(cart_machine).ram_write(0x0001, 0x37);
 			tests.check(ram_byte == static_cast<uint8_t>(rom_byte ^ 0xFF),
 			            "banking cartridge ROM out reveals the RAM underneath");
-			tests.check(cart_machine._state->ram_read(0x8000) == rom_byte, "banking cartridge ROM back in restores it");
+			tests.check(state(cart_machine).ram_read(0x8000) == rom_byte, "banking cartridge ROM back in restores it");
 		}
 	}
 
@@ -1847,14 +2173,15 @@ int main(const int argc, char** argv)
 	{
 		const auto crt = read_file(fixture_folder / "pitfall.crt");
 		machine cart_machine;
-		if (cart_machine.load_crt(crt.data(), crt.size()))
+		if (cart_machine.load_crt(crt))
 		{
-			const auto rom_byte = cart_machine._state->ram_read(0x8000);
-			const auto pc = cart_machine._state->cpu.pc;
+			const auto rom_byte = state(cart_machine).ram_read(0x8000);
+			const auto pc = state(cart_machine).cpu.pc;
 			auto truncated = crt;
 			truncated.resize(0x40); // a valid header, but no CHIP packets
-			tests.check(!cart_machine.load_crt(truncated.data(), truncated.size()), "a CRT with no ROM is rejected");
-			tests.check(cart_machine._state->ram_read(0x8000) == rom_byte && cart_machine._state->cpu.pc == pc,
+			tests.check(cart_machine.load_crt(truncated).error() == error::truncated,
+			            "a CRT with no ROM is rejected as truncated");
+			tests.check(state(cart_machine).ram_read(0x8000) == rom_byte && state(cart_machine).cpu.pc == pc,
 			            "a rejected CRT leaves the inserted cartridge running");
 		}
 	}
@@ -1880,13 +2207,13 @@ int main(const int argc, char** argv)
 		crt.insert(crt.end(), rom.begin(), rom.end());
 
 		machine ultimax;
-		const bool ultimax_loaded = ultimax.load_crt(crt.data(), crt.size());
-		tests.check(ultimax_loaded && ultimax._state->cpu.pc == 0xF000,
+		const bool ultimax_loaded = ultimax.load_crt(crt).has_value();
+		tests.check(ultimax_loaded && state(ultimax).cpu.pc == 0xF000,
 		            "a 4K Ultimax cartridge supplies the reset vector");
-		tests.check(ultimax._state->ram_read(0xE123) == 0x5A && ultimax._state->ram_read(0xF123) == 0x5A,
+		tests.check(state(ultimax).ram_read(0xE123) == 0x5A && state(ultimax).ram_read(0xF123) == 0x5A,
 		            "a 4K Ultimax ROM repeats through $E000-$FFFF");
 		uint8_t vic_byte = 0;
-		tests.check(ultimax._state->cart.vic_read(0x3123, vic_byte) && vic_byte == 0x5A,
+		tests.check(state(ultimax).cart.vic_read(0x3123, vic_byte) && vic_byte == 0x5A,
 		            "the VIC sees an Ultimax cartridge's ROM at $3000");
 	}
 
@@ -1940,9 +2267,8 @@ int main(const int argc, char** argv)
 			                           {1, 0x8000, 0x2000, 0x11},
 			                           {1, 0xA000, 0x2000, 0x21}});
 			machine m;
-			auto& s = *m._state;
-			tests.check(m.load_crt(crt.data(), crt.size()) && s.ram_read(0xE000) == 0x20,
-			            "EasyFlash boots in Ultimax mode, from ROMH");
+			auto& s = state(m);
+			tests.check(m.load_crt(crt) && s.ram_read(0xE000) == 0x20, "EasyFlash boots in Ultimax mode, from ROMH");
 			s.ram_write(0xDE02, 0x07);
 			tests.check(s.ram_read(0x8000) == 0x10 && s.ram_read(0xA000) == 0x20,
 			            "EasyFlash's $DE02 = 7 selects 16K mode");
@@ -1962,9 +2288,8 @@ int main(const int argc, char** argv)
 		{
 			const auto crt = make_crt(4, 0, 0, {{0, 0x8000, 0x2000, 0x30}, {0, 0xA000, 0x2000, 0x31}});
 			machine m;
-			auto& s = *m._state;
-			tests.check(m.load_crt(crt.data(), crt.size()) && s.ram_read(0xA000) == 0x31,
-			            "Simons' BASIC starts in 16K mode");
+			auto& s = state(m);
+			tests.check(m.load_crt(crt) && s.ram_read(0xA000) == 0x31, "Simons' BASIC starts in 16K mode");
 			(void)s.ram_read(0xDE00);
 			tests.check(s.ram_read(0x8000) == 0x30 && s.ram_read(0xA000) == basic_first,
 			            "reading IO1 drops Simons' BASIC to 8K, showing BASIC");
@@ -1976,9 +2301,8 @@ int main(const int argc, char** argv)
 		{
 			const auto crt = make_crt(11, 0, 0, {{0, 0x8000, 0x2000, 0x40}, {0, 0xA000, 0x2000, 0x41}});
 			machine m;
-			auto& s = *m._state;
-			tests.check(m.load_crt(crt.data(), crt.size()) && s.ram_read(0xA000) == 0x41,
-			            "a Westermann cartridge starts in 16K mode");
+			auto& s = state(m);
+			tests.check(m.load_crt(crt) && s.ram_read(0xA000) == 0x41, "a Westermann cartridge starts in 16K mode");
 			(void)s.ram_read(0xDF00);
 			tests.check(s.ram_read(0x8000) == 0x40 && s.ram_read(0xA000) == basic_first, "reading IO2 drops it to 8K");
 		}
@@ -1991,9 +2315,8 @@ int main(const int argc, char** argv)
 			                           {0, 0xA000, 0x2000, 0x60},
 			                           {1, 0xA000, 0x2000, 0x61}});
 			machine m;
-			auto& s = *m._state;
-			tests.check(m.load_crt(crt.data(), crt.size()) && s.ram_read(0xA000) == 0x60,
-			            "Zaxxon starts on its first ROMH bank");
+			auto& s = state(m);
+			tests.check(m.load_crt(crt) && s.ram_read(0xA000) == 0x60, "Zaxxon starts on its first ROMH bank");
 			tests.check(s.ram_read(0x9000) == 0x50 && s.ram_read(0xA000) == 0x61,
 			            "reading ROML's upper 4K selects the second ROMH bank");
 			tests.check(s.ram_read(0x8000) == 0x50 && s.ram_read(0xA000) == 0x60,
@@ -2004,9 +2327,8 @@ int main(const int argc, char** argv)
 		{
 			const auto crt = make_crt(57, 0, 1, {{0, 0x8000, 0x2000, 0x70}, {1, 0x8000, 0x2000, 0x71}});
 			machine m;
-			auto& s = *m._state;
-			tests.check(m.load_crt(crt.data(), crt.size()) && s.ram_read(0x8000) == 0x70,
-			            "an RGCD cartridge starts on bank 0");
+			auto& s = state(m);
+			tests.check(m.load_crt(crt) && s.ram_read(0x8000) == 0x70, "an RGCD cartridge starts on bank 0");
 			s.ram_write(0xDE00, 0x01);
 			tests.check(s.ram_read(0x8000) == 0x71, "RGCD's $DE00 picks another bank");
 			s.ram_write(0xDE00, 0x08);
@@ -2019,7 +2341,7 @@ int main(const int argc, char** argv)
 	// RAM under $D000-$DFFF without touching the chips, and read it back.
 	{
 		machine m;
-		auto& s = *m._state;
+		auto& s = state(m);
 		s.ram_write(0xD020, 0x05); // border green, I/O banked in
 		s.ram_write(0x0001, 0x34); // all RAM
 		s.ram_write(0xD020, 0xAA);
@@ -2039,12 +2361,12 @@ int main(const int argc, char** argv)
 	// its own right: recomputing the interrupt line must not discard it.
 	{
 		machine m;
-		m._state->cpu.clear_interrupt();
+		state(m).cpu.clear_interrupt();
 		m.irq();
-		m._state->read_cia1(0xDC0D); // reading the ICR recomputes the IRQ line
-		tests.check(m._state->irq_pending, "an external IRQ survives a CIA register read");
+		state(m).read_cia1(0xDC0D); // reading the ICR recomputes the IRQ line
+		tests.check(state(m).irq_pending, "an external IRQ survives a CIA register read");
 		m.exec(1);
-		tests.check(!m._state->ext_irq && (m._state->cpu.status & FLAG_INTERRUPT) != 0,
+		tests.check(!state(m).ext_irq && (state(m).cpu.status & FLAG_INTERRUPT) != 0,
 		            "an external IRQ is taken once and then released");
 	}
 
@@ -2058,11 +2380,11 @@ int main(const int argc, char** argv)
 			if (std::strcmp(opcodes[op].name, "UNDEFINED") != 0) continue;
 			if (opcodes[op].length == 0) continue; // JAM: the CPU deliberately spins
 			machine m;
-			m._state->raw_ram = true;
-			m._state->cpu.pc = 0x1000;
-			m._state->RAM[0x1000] = static_cast<uint8_t>(op);
+			state(m).raw_ram = true;
+			state(m).cpu.pc = 0x1000;
+			state(m).RAM[0x1000] = static_cast<uint8_t>(op);
 			m.exec(1);
-			if (m._state->cpu.pc != 0x1000 + opcodes[op].length) all_match = false;
+			if (state(m).cpu.pc != 0x1000 + opcodes[op].length) all_match = false;
 		}
 		tests.check(all_match, "undocumented opcodes advance the PC by their table length");
 	}
@@ -2074,7 +2396,7 @@ int main(const int argc, char** argv)
 		run_until_screen_contains(audio, "READY.", boot_cycle_limit);
 		audio.set_audio_enabled(true); // sync the audio clock to the post-boot cycle
 
-		auto& sid = audio._state->sid;
+		auto& sid = state(audio).sid;
 		sid.write_now(0x18, 0x0F); // master volume max, no filter
 		sid.write_now(0x00, 0x00); // voice 1 frequency low
 		sid.write_now(0x01, 0x20); // voice 1 frequency high
@@ -2085,9 +2407,9 @@ int main(const int argc, char** argv)
 		audio.exec(20'000); // ~one frame of cycles
 
 		int16_t buffer[2048];
-		const int samples = audio.generate_audio(buffer, 2048);
+		const auto samples = audio.generate_audio(buffer);
 		bool non_silent = false;
-		for (int i = 0; i < samples; ++i)
+		for (size_t i = 0; i < samples; ++i)
 			if (buffer[i] != 0)
 			{
 				non_silent = true;
@@ -2104,7 +2426,7 @@ int main(const int argc, char** argv)
 	{
 		const auto tune_bytes = read_file(fixture_folder / "cybernoid.sid");
 		machine tune;
-		const bool tune_loaded = tune.load_sid(tune_bytes.data(), tune_bytes.size());
+		const bool tune_loaded = tune.load_sid(tune_bytes).has_value();
 		tests.check(tune_loaded, "loads cybernoid.sid tune");
 
 		bool non_silent = false;
@@ -2112,8 +2434,8 @@ int main(const int argc, char** argv)
 		for (int frame = 0; frame < 100 && !non_silent; ++frame)
 		{
 			tune.exec(20'000);
-			const int samples = tune.generate_audio(buffer, 2048);
-			for (int i = 0; i < samples; ++i)
+			const auto samples = tune.generate_audio(buffer);
+			for (size_t i = 0; i < samples; ++i)
 				if (buffer[i] != 0)
 				{
 					non_silent = true;
@@ -2128,13 +2450,13 @@ int main(const int argc, char** argv)
 	{
 		const auto tune_bytes = read_file(fixture_folder / "cybernoid.sid");
 		machine tune;
-		tune.load_sid(tune_bytes.data(), tune_bytes.size());
+		(void)tune.load_sid(tune_bytes);
 		tune.exec(20'000);
 
-		const sid_player_state& player = tune._state->sid_player;
+		const sid_player_state& player = state(tune).sid_player;
 		auto screen = [&]
 		{
-			return tune._state->RAM + player.screen_base;
+			return state(tune).RAM + player.screen_base;
 		};
 
 		// Screen codes back to ASCII: letters are 1-26, and space through '?'
@@ -2179,38 +2501,37 @@ int main(const int argc, char** argv)
 	// A tune's header read without loading it - what a host lists or indexes a
 	// tune by - and the same validation load_sid() applies.
 	{
-		sid_tune_info info;
 		const auto cybernoid = read_file(fixture_folder / "cybernoid.sid");
-		tests.check(machine::parse_sid(cybernoid.data(), cybernoid.size(), info), "parse_sid reads a PSID header");
+		const auto tune = read_sid_tune(cybernoid);
+		const auto& info = *tune;
+		tests.check(tune.has_value(), "read_sid_tune reads a PSID header");
 		tests.check(std::string_view(info.title) == "Cybernoid" && std::string_view(info.author) == "Jeroen Tel" &&
 		                std::string_view(info.released) == "1988 Hewson",
-		            "parse_sid reads the title, author and release");
+		            "read_sid_tune reads the title, author and release");
 		tests.check(!info.rsid && info.version == 2 && info.songs == 2 && info.start_song == 1,
-		            "parse_sid reads the format, sub-tune count and start tune");
+		            "read_sid_tune reads the format, sub-tune count and start tune");
 		tests.check(info.load_address == 0xAE00 && info.init_address == 0xAE00 && info.play_address == 0xAE06,
-		            "parse_sid resolves the embedded load address and a zero init address");
-		tests.check(!info.chip_8580 && !info.ntsc, "parse_sid reads the 6581 and PAL flags");
+		            "read_sid_tune resolves the embedded load address and a zero init address");
+		tests.check(!info.chip_8580 && !info.ntsc, "read_sid_tune reads the 6581 and PAL flags");
 
-		sid_tune_info ninja;
 		const auto last_ninja = read_file(fixture_folder / "last_ninja.sid");
-		tests.check(machine::parse_sid(last_ninja.data(), last_ninja.size(), ninja) && ninja.songs == 11 &&
-		                ninja.start_song == 3 && ninja.load_address == 0x2000 && ninja.init_address == 0x2003 &&
-		                ninja.play_address == 0x2000,
-		            "parse_sid reads a tune that starts on a later sub-tune");
+		const auto ninja = read_sid_tune(last_ninja);
+		tests.check(ninja && ninja->songs == 11 && ninja->start_song == 3 && ninja->load_address == 0x2000 &&
+		                ninja->init_address == 0x2003 && ninja->play_address == 0x2000,
+		            "read_sid_tune reads a tune that starts on a later sub-tune");
 
-		sid_tune_info giana;
 		const auto ggs = read_file(fixture_folder / "ggs.sid");
-		tests.check(machine::parse_sid(ggs.data(), ggs.size(), giana) && giana.rsid && giana.songs == 23,
-		            "parse_sid reads an RSID header");
+		const auto giana = read_sid_tune(ggs);
+		tests.check(giana && giana->rsid && giana->songs == 23, "read_sid_tune reads an RSID header");
 
 		std::vector<uint8_t> broken = cybernoid;
 		broken[0] = 'X';
-		sid_tune_info rejected;
 		machine untouched;
-		tests.check(!machine::parse_sid(broken.data(), broken.size(), rejected) &&
-		                !untouched.load_sid(broken.data(), broken.size()),
-		            "parse_sid and load_sid both refuse a bad magic number");
-		tests.check(!machine::parse_sid(cybernoid.data(), 0x7B, rejected), "parse_sid refuses a truncated header");
+		tests.check(read_sid_tune(broken).error() == error::unrecognised &&
+		                untouched.load_sid(broken).error() == error::unrecognised,
+		            "read_sid_tune and load_sid both refuse a bad magic number as unrecognised");
+		tests.check(read_sid_tune(std::span(cybernoid).first(0x7B)).error() == error::truncated,
+		            "read_sid_tune refuses a truncated header as truncated");
 	}
 
 	// The SID monitor hooks: register writes are counted, envelopes are live while
@@ -2224,19 +2545,17 @@ int main(const int argc, char** argv)
 			for (int frame = 0; frame < frames; ++frame)
 			{
 				m.exec(pal_cycles_per_frame);
-				const int samples = m.generate_audio(buffer, 4096);
+				const auto samples = m.generate_audio(buffer);
 				pcm.insert(pcm.end(), buffer, buffer + samples);
 			}
 			return pcm;
 		};
 
 		machine plain;
-		plain.load_sid(tune_bytes.data(), tune_bytes.size());
-		sid_snapshot before;
-		plain.capture_sid(before);
+		(void)plain.load_sid(tune_bytes);
+		const auto before = plain.capture_sid();
 		const auto plain_pcm = render(plain, 100);
-		sid_snapshot after;
-		plain.capture_sid(after);
+		const auto after = plain.capture_sid();
 
 		uint32_t writes = 0;
 		bool envelope_live = false;
@@ -2244,11 +2563,11 @@ int main(const int argc, char** argv)
 		for (int v = 0; v < 3; ++v) envelope_live = envelope_live || after.envelope[v] != 0;
 		tests.check(writes > 100, "capture_sid counts the play routine's register writes");
 		tests.check(envelope_live, "capture_sid reports a sounding voice's envelope level");
-		tests.check(std::equal(after.regs, after.regs + 32, plain._state->sid_regs),
+		tests.check(std::equal(after.regs, after.regs + 32, state(plain).sid_regs),
 		            "capture_sid copies the register file");
 
 		machine muted;
-		muted.load_sid(tune_bytes.data(), tune_bytes.size());
+		(void)muted.load_sid(tune_bytes);
 		muted.set_sid_voice_muted(0, true);
 		tests.check(muted.sid_voice_muted(0) && !muted.sid_voice_muted(1), "a muted voice reports as muted");
 		const auto muted_pcm = render(muted, 100);
@@ -2256,7 +2575,7 @@ int main(const int argc, char** argv)
 		            "muting a voice changes the output");
 
 		machine silent;
-		silent.load_sid(tune_bytes.data(), tune_bytes.size());
+		(void)silent.load_sid(tune_bytes);
 		for (int v = 0; v < 3; ++v) silent.set_sid_voice_muted(v, true);
 		const auto silent_pcm = render(silent, 100);
 		int peak = 0, plain_peak = 0;
@@ -2266,7 +2585,7 @@ int main(const int argc, char** argv)
 			plain_peak = std::max(plain_peak, std::abs(static_cast<int>(plain_pcm[i])));
 		tests.check(peak * 20 < plain_peak, "muting every voice silences the tune");
 
-		silent.sid_select_song(2);
+		tests.check(silent.sid_select_song(2).has_value(), "sid_select_song starts another sub-tune");
 		tests.check(silent.sid_voice_muted(2), "a mute survives a change of sub-tune");
 		silent.set_sid_voice_muted(2, false);
 		tests.check(!silent.sid_voice_muted(2), "a voice can be unmuted");
@@ -2276,7 +2595,7 @@ int main(const int argc, char** argv)
 	{
 		const auto tune_bytes = read_file(fixture_folder / "cybernoid.sid");
 		machine m;
-		m.load_sid(tune_bytes.data(), tune_bytes.size());
+		(void)m.load_sid(tune_bytes);
 		m.exec(pal_cycles_per_frame);
 		m.reset();
 		tests.check(!m.sid_player_active(), "reset leaves a playing tune");
@@ -2315,41 +2634,37 @@ int main(const int argc, char** argv)
 
 		machine booted_debug;
 		booted_debug.exec(3'000'000);
-		const uint8_t before = booted_debug._state->cia1.icr_data;
+		const uint8_t before = state(booted_debug).cia1.icr_data;
 
-		debug_state snapshot;
-		booted_debug.capture_debug(snapshot);
+		const auto snapshot = booted_debug.capture_debug();
 
-		tests.check(snapshot.pc == booted_debug._state->cpu.pc, "debug snapshot reports the PC");
-		tests.check(snapshot.disasm_count == DEBUG_DISASM_LINES &&
-		                snapshot.disasm[snapshot.current].address == snapshot.pc,
+		tests.check(snapshot.pc == state(booted_debug).cpu.pc, "debug snapshot reports the PC");
+		tests.check(snapshot.disassembly_count == disassembly_lines &&
+		                snapshot.disassembly[snapshot.current].address == snapshot.pc,
 		            "disassembly window lands on the PC");
-		tests.check(booted_debug._state->cia1.icr_data == before, "debug snapshot leaves latched I/O untouched");
+		tests.check(state(booted_debug).cia1.icr_data == before, "debug snapshot leaves latched I/O untouched");
 	}
 
 	disk_directory disk;
 	const auto listed = list_disk(fixture_folder / "1942.d64", &disk);
 	tests.check(listed, "lists 1942.d64 directory");
-	tests.check(disk.format == disk_image_format::d64, "detects D64 format");
+	tests.check(disk.format == disk_format::d64, "detects D64 format");
 	tests.check(disk.name == "1986 ELITE", "reads D64 disk name");
 	tests.check(has_entry_starting_with(disk, "1942"), "finds 1942 program on disk");
-	tests.check(recognizes_empty_disk(349696, 91392, disk_image_format::d71), "detects D71 format");
-	tests.check(recognizes_empty_disk(819200, 399360, disk_image_format::d81), "detects D81 format");
+	tests.check(recognizes_empty_disk(349696, 91392, disk_format::d71), "detects D71 format");
+	tests.check(recognizes_empty_disk(819200, 399360, disk_format::d81), "detects D81 format");
 
 	// Extract the first program off the disk (as LOAD"*",8 would) and by name.
 	{
 		const auto d64 = read_file(fixture_folder / "1942.d64");
-		std::vector<uint8_t> first;
-		const bool got_first = read_disk_file(d64.data(), d64.size(), "*", first);
-		tests.check(got_first && first.size() > 2, "extracts first program from 1942.d64");
+		const auto first = read_disk_file(d64, to_petscii("*")).value();
+		tests.check(first.size() > 2, "extracts first program from 1942.d64");
 
-		std::vector<uint8_t> by_name;
-		read_disk_file(d64.data(), d64.size(), "1942*", by_name);
+		const auto by_name = read_disk_file(d64, to_petscii("1942*")).value();
 		tests.check(!by_name.empty() && by_name == first, "extracts disk file by name pattern");
 
 		// CBM DOS wildcards: '?' matches one character, '*' the rest of the name.
-		std::vector<uint8_t> by_glob;
-		read_disk_file(d64.data(), d64.size(), "19?2 D*", by_glob);
+		const auto by_glob = read_disk_file(d64, to_petscii("19?2 D*")).value();
 		tests.check(!by_glob.empty() && by_glob != first, "matches a ? wildcard mid-pattern");
 		tests.check(disk.free_blocks > 0 && disk.free_blocks < 664, "counts free blocks from the BAM");
 	}
@@ -2361,9 +2676,9 @@ int main(const int argc, char** argv)
 		const auto d64 = read_file(fixture_folder / "1942.d64");
 
 		machine drive;
-		tests.check(drive.insert_disk(d64.data(), d64.size()), "inserts a disk image into device 8");
+		tests.check(drive.insert_disk(d64).has_value(), "inserts a disk image into device 8");
 		tests.check(drive.has_disk(), "reports the drive as loaded");
-		tests.check(!drive.insert_disk(prg.data(), prg.size()), "rejects a non-disk image");
+		tests.check(drive.insert_disk(prg).error() == error::unrecognised, "rejects a non-disk image as unrecognised");
 		drive.eject_disk();
 		tests.check(!drive.has_disk(), "reports the drive as empty after eject");
 	}
@@ -2372,15 +2687,14 @@ int main(const int argc, char** argv)
 	// results back: carry clear, X/Y = end address + 1, and the file in RAM.
 	{
 		const auto d64 = read_file(fixture_folder / "1942.d64");
-		std::vector<uint8_t> expected;
-		read_disk_file(d64.data(), d64.size(), "1942 D*", expected);
+		const auto expected = read_disk_file(d64, to_petscii("1942 D*")).value();
 
 		machine drive;
-		drive.insert_disk(d64.data(), d64.size());
+		(void)drive.insert_disk(d64);
 		tests.check(run_until_screen_contains(drive, "READY.", boot_cycle_limit), "boots with a disk inserted");
 
 		constexpr std::string_view name = "1942 D*";
-		for (size_t i = 0; i < name.size(); ++i) drive._state->RAM[0xC100 + i] = static_cast<uint8_t>(name[i]);
+		for (size_t i = 0; i < name.size(); ++i) state(drive).RAM[0xC100 + i] = static_cast<uint8_t>(name[i]);
 
 		// clang-format off
 		const uint8_t routine[] = {
@@ -2397,18 +2711,18 @@ int main(const int argc, char** argv)
 			0x60,                                    // RTS
 		};
 		// clang-format on
-		std::copy(std::begin(routine), std::end(routine), drive._state->RAM + 0xC000);
+		std::copy(std::begin(routine), std::end(routine), state(drive).RAM + 0xC000);
 
 		type_line(drive, "SYS 49152");
 		drive.exec(command_cycle_limit);
 
 		const auto load_addr = static_cast<uint16_t>(expected[0] | expected[1] << 8);
-		const auto end = static_cast<uint16_t>(drive._state->RAM[0xFB] | drive._state->RAM[0xFC] << 8);
+		const auto end = static_cast<uint16_t>(state(drive).RAM[0xFB] | state(drive).RAM[0xFC] << 8);
 		tests.check(expected.size() > 2, "reads the file the routine asks for");
-		tests.check((drive._state->RAM[0xFD] & FLAG_CARRY) == 0, "kernal LOAD reports success");
+		tests.check((state(drive).RAM[0xFD] & FLAG_CARRY) == 0, "kernal LOAD reports success");
 		tests.check(end == static_cast<uint16_t>(load_addr + expected.size() - 2),
 		            "kernal LOAD returns the end address in X/Y");
-		tests.check(std::equal(expected.begin() + 2, expected.end(), drive._state->RAM + load_addr),
+		tests.check(std::equal(expected.begin() + 2, expected.end(), state(drive).RAM + load_addr),
 		            "kernal LOAD copies the file into RAM");
 	}
 
@@ -2418,7 +2732,7 @@ int main(const int argc, char** argv)
 		const auto d64 = read_file(fixture_folder / "1942.d64");
 
 		machine dir;
-		dir.insert_disk(d64.data(), d64.size());
+		(void)dir.insert_disk(d64);
 		run_until_screen_contains(dir, "READY.", boot_cycle_limit);
 		type_line(dir, "LOAD\"$\",8");
 		dir.exec(command_cycle_limit);
@@ -2429,7 +2743,7 @@ int main(const int argc, char** argv)
 		            "directory listing ends with the free block count");
 
 		machine missing;
-		missing.insert_disk(d64.data(), d64.size());
+		(void)missing.insert_disk(d64);
 		run_until_screen_contains(missing, "READY.", boot_cycle_limit);
 		type_line(missing, "LOAD\"NOSUCHFILE\",8");
 		tests.check(run_until_screen_contains(missing, "FILE NOT FOUND", command_cycle_limit),
@@ -2441,21 +2755,20 @@ int main(const int argc, char** argv)
 	// and a request for a device we do not model must fall through to the ROM.
 	{
 		const auto d64 = read_file(fixture_folder / "1942.d64");
-		std::vector<uint8_t> expected;
-		read_disk_file(d64.data(), d64.size(), "1942 D*", expected);
+		const auto expected = read_disk_file(d64, to_petscii("1942 D*")).value();
 
 		machine basic_load;
-		basic_load.insert_disk(d64.data(), d64.size());
+		(void)basic_load.insert_disk(d64);
 		run_until_screen_contains(basic_load, "READY.", boot_cycle_limit);
 		type_line(basic_load, "LOAD\"1942 D*\",8");
 		basic_load.exec(command_cycle_limit);
 
 		const auto end = static_cast<uint16_t>(0x0801 + expected.size() - 2);
-		const auto vars = static_cast<uint16_t>(basic_load._state->RAM[0x2D] | basic_load._state->RAM[0x2E] << 8);
+		const auto vars = static_cast<uint16_t>(state(basic_load).RAM[0x2D] | state(basic_load).RAM[0x2E] << 8);
 		tests.check(vars == end, "a relocating load leaves BASIC's start-of-variables at the end address");
 
 		machine other_device;
-		other_device.insert_disk(d64.data(), d64.size());
+		(void)other_device.insert_disk(d64);
 		run_until_screen_contains(other_device, "READY.", boot_cycle_limit);
 		type_line(other_device, "LOAD\"1942 D*\",9");
 		tests.check(run_until_screen_contains(other_device, "DEVICE NOT PRESENT", command_cycle_limit),
@@ -2465,28 +2778,25 @@ int main(const int argc, char** argv)
 	// The directory lists DEL entries, as a drive does, with each name's bytes.
 	{
 		const auto d64 = read_file(fixture_folder / "1942.d64");
-		disk_directory dir;
-		read_disk_directory(d64.data(), d64.size(), dir);
-		const bool lists_del = std::any_of(dir.entries.begin(), dir.entries.end(),
-		                                   [](const auto& e) { return e.raw_type == 0x80 && e.type == "DEL"; });
+		const auto dir = read_disk_directory(d64).value();
+		const bool lists_del = std::any_of(dir.entries.begin(), dir.entries.end(), [](const auto& e)
+		{ return e.type == 0x80 && std::string_view(e.type_name()) == "DEL"; });
 		tests.check(lists_del, "the directory lists DEL entries as a drive does");
 		const std::vector<uint8_t> first_name = {'1', '9', '4', '2', ' ', '+', '8', 'D',
 		                                         'F', 'H', ' ', ' ', '[', 'N', '0', ']'};
-		tests.check(!dir.entries.empty() && dir.entries.front().raw_name == first_name,
+		tests.check(!dir.entries.empty() && dir.entries.front().name == first_name,
 		            "a directory entry carries its PETSCII name without the padding");
 	}
 
 	// Autostarting a disk types LOAD"name",8,1 and RUN as a user would.
 	{
 		const auto d64 = read_file(fixture_folder / "1942.d64");
-		disk_directory dir;
-		read_disk_directory(d64.data(), d64.size(), dir);
-		std::vector<uint8_t> expected;
-		read_disk_file(d64.data(), d64.size(), "1942 D*", expected);
+		const auto dir = read_disk_directory(d64).value();
+		const auto expected = read_disk_file(d64, to_petscii("1942 D*")).value();
 		const auto& docs = dir.entries[1]; // "1942 DOCS   [N0]"
 
 		machine m;
-		const bool started = m.autostart_disk(d64.data(), d64.size(), docs.raw_name.data(), docs.raw_name.size());
+		const bool started = m.autostart_disk(d64, docs.name).has_value();
 		int frames = 0;
 		while (m.autostarting() && frames < 1000)
 		{
@@ -2497,7 +2807,7 @@ int main(const int argc, char** argv)
 		std::cout << "  autostart took " << frames << " frames\n";
 		tests.check(started && frames < 400, "an autostart is over within a few seconds of emulated time");
 		tests.check(screen_contains(m, "LOAD\"1942 DOCS   "), "an autostart types the LOAD a user would");
-		tests.check(std::equal(expected.begin() + 2, expected.begin() + 2 + 64, m._state->RAM + load),
+		tests.check(std::equal(expected.begin() + 2, expected.begin() + 2 + 64, state(m).RAM + load),
 		            "an autostart loads the file it names");
 		bool ran = false;
 		for (int i = 0; i < 50 && !ran; ++i)
@@ -2509,9 +2819,19 @@ int main(const int argc, char** argv)
 
 		const uint8_t missing[] = {'N', 'O', 'P', 'E'};
 		machine untouched;
-		tests.check(!untouched.autostart_disk(d64.data(), d64.size(), missing, sizeof(missing)) &&
-		                !untouched.has_disk(),
+		tests.check(untouched.autostart_disk(d64, missing).error() == error::not_found && !untouched.has_disk(),
 		            "an autostart of a file the disk does not hold leaves the machine alone");
+
+		// With no name, the first program, as LOAD"*",8,1 loads it.
+		machine first_program;
+		const bool started_first = first_program.autostart_disk(d64).has_value();
+		for (int i = 0; first_program.autostarting() && i < 1000; ++i) first_program.exec(pal_cycles_per_frame);
+		const auto first_file = read_disk_file(d64).value();
+		const auto first_load = static_cast<uint16_t>(first_file[0] | first_file[1] << 8);
+		tests.check(started_first && screen_contains(first_program, "LOAD\"*\",8,1") &&
+		                std::equal(first_file.begin() + 2, first_file.begin() + 2 + 64,
+		                           state(first_program).RAM + first_load),
+		            "an autostart with no name loads the disk's first program");
 	}
 
 	// An autostart starts the entry it names, though a drive takes the name it
@@ -2523,22 +2843,17 @@ int main(const int argc, char** argv)
 		const auto starts_named = [&](const std::vector<uint8_t>& d64, const std::string_view name)
 		{
 			machine m;
-			if (!m.autostart_disk(d64.data(), d64.size(), reinterpret_cast<const uint8_t*>(name.data()), name.size()))
-				return false;
+			if (!m.autostart_disk(d64, to_petscii(name))) return false;
 			for (int frames = 0; m.autostarting() && frames < 1000; ++frames) m.exec(pal_cycles_per_frame);
 			return run_until_screen_contains(m, "THE NAMED FILE", command_cycle_limit) &&
 			       !screen_contains(m, "THE FIRST FILE");
 		};
 
 		const auto stars = make_d64({{"GAME", first}, {"*INTRO*", named}});
-		std::vector<uint8_t> read;
-		tests.check(read_disk_file_petscii(stars.data(), stars.size(), reinterpret_cast<const uint8_t*>("*INTRO*"), 7,
-		                                   read) &&
-		                read == first,
+		const auto intro = to_petscii("*INTRO*");
+		tests.check(read_disk_file(stars, intro).value() == first,
 		            "as a pattern, a name holding '*' matches a file listed before it");
-		tests.check(read_disk_file_entry(stars.data(), stars.size(), reinterpret_cast<const uint8_t*>("*INTRO*"), 7,
-		                                 read) &&
-		                read == named,
+		tests.check(read_disk_file(stars, intro, name_match::exact).value() == named,
 		            "as an entry's name it reads that entry");
 		tests.check(starts_named(stars, "*INTRO*"), "an autostart starts the entry whose name holds '*'");
 
@@ -2549,7 +2864,7 @@ int main(const int argc, char** argv)
 	// Autostarting a program puts it in memory once BASIC is ready, then runs it.
 	{
 		machine m;
-		const bool started = m.autostart_prg(prg.data(), prg.size());
+		const bool started = m.autostart_prg(prg).has_value();
 		int frames = 0;
 		while (m.autostarting() && frames < 1000)
 		{
@@ -2563,7 +2878,7 @@ int main(const int argc, char** argv)
 		std::memcpy(p00.data(), "C64File", 7);
 		p00.insert(p00.end(), prg.begin(), prg.end());
 		machine from_p00;
-		tests.check(from_p00.autostart_prg(p00.data(), p00.size()), "an autostart accepts a .p00's program");
+		tests.check(from_p00.autostart_prg(p00).has_value(), "an autostart accepts a .p00's program");
 	}
 
 	// A .t64 archive's files come out in PRG form.
@@ -2584,27 +2899,76 @@ int main(const int argc, char** argv)
 		std::memcpy(entry + 16, "EXAMPLE         ", 16);
 		t64.insert(t64.end(), prg.begin() + 2, prg.end());
 
-		std::vector<tape_entry> files;
-		std::vector<uint8_t> extracted;
-		tests.check(read_tape_directory(t64.data(), t64.size(), files) && files.size() == 1 &&
-		                files[0].filename == "EXAMPLE" && files[0].length == prg.size() - 2,
+		const auto tape = read_tape_directory(t64);
+		tests.check(tape && tape->entries.size() == 1 && tape->entries[0].filename == "EXAMPLE" &&
+		                tape->entries[0].length == prg.size() - 2,
 		            "a .t64 lists its files, cut to the data it holds");
-		tests.check(read_tape_file(t64.data(), t64.size(), "example", extracted) && extracted == prg,
-		            "a .t64 file comes out in PRG form");
+		tests.check(read_tape_file(t64, to_petscii("example")).value() == prg, "a .t64 file comes out in PRG form");
 
 		const uint8_t stored[] = {'E', 'X', 'A', 'M', 'P', 'L', 'E'};
 		const uint8_t folded[] = {'e', 'x', 'a', 'm', 'p', 'l', 'e'};
-		tests.check(read_tape_file_petscii(t64.data(), t64.size(), stored, sizeof(stored), extracted) &&
-		                extracted == prg,
-		            "a .t64 file is found by the name it stores");
-		tests.check(!read_tape_file_petscii(t64.data(), t64.size(), folded, sizeof(folded), extracted),
+		tests.check(read_tape_file(t64, stored).value() == prg, "a .t64 file is found by the name it stores");
+		tests.check(read_tape_file(t64, folded).error() == error::not_found,
 		            "a stored .t64 name is matched byte for byte, with nothing folded");
 
 		const uint8_t pattern[] = {'E', 'X', '*'};
-		tests.check(read_tape_file_entry(t64.data(), t64.size(), stored, sizeof(stored), extracted) &&
-		                extracted == prg &&
-		                !read_tape_file_entry(t64.data(), t64.size(), pattern, sizeof(pattern), extracted),
+		tests.check(read_tape_file(t64, stored, name_match::exact).value() == prg &&
+		                read_tape_file(t64, pattern, name_match::exact).error() == error::not_found,
 		            "a .t64 entry is read by the name it stores, in which '*' is not a pattern");
+
+		// An entry whose data lies outside the archive is listed, as its directory
+		// says it is there, but only a file the archive holds is read.
+		auto two = t64;
+		two[34] = 2;
+		two[36] = 2;
+		std::vector<uint8_t> gone(32, 0);
+		gone[0] = 1;
+		gone[1] = 0x82;
+		gone[2] = 0x01;
+		gone[3] = 0x08;
+		gone[8] = 0xFF;
+		gone[9] = 0xFF; // far past the archive's end
+		std::memcpy(gone.data() + 16, "GONE            ", 16);
+		two.insert(two.begin() + 64, gone.begin(), gone.end());
+		two[96 + 8] = 128; // EXAMPLE's data moved along by the entry
+		const auto with_gone = read_tape_directory(two);
+		tests.check(with_gone && with_gone->entries.size() == 2 && with_gone->entries[0].length == 0 &&
+		                read_tape_file(two).value() == prg,
+		            "a .t64 lists an entry with no data, and its first file with data is the first program");
+
+		// An archive that says it holds nothing still lists its first entry.
+		auto none_used = t64;
+		none_used[36] = 0;
+		const auto first_entry = read_tape_directory(none_used);
+		tests.check(first_entry && first_entry->entries.size() == 1,
+		            "a .t64 that says it uses no entry lists its first");
+	}
+
+	// identify tells media apart as the listing and autostart take them.
+	{
+		const auto d64 = read_file(fixture_folder / "1942.d64");
+		const auto sid = read_file(fixture_folder / "cybernoid.sid");
+		const auto crt = read_file(fixture_folder / "pitfall.crt");
+		std::vector<uint8_t> p00(26, 0);
+		std::memcpy(p00.data(), "C64File", 7);
+		std::memcpy(p00.data() + 8, "my tape game", 12); // a P00 whose name says "tape", as a T64's description does
+		std::vector<uint8_t> t64(64, 0);
+		std::memcpy(t64.data(), "C64S tape image file", 20);
+		std::vector<uint8_t> cassette = t64;
+		std::memcpy(cassette.data(), "C64 cassette image  ", 20);
+		tests.check(identify(d64) == media_kind::disk && identify(sid) == media_kind::sid &&
+		                identify(crt) == media_kind::cartridge && identify(p00) == media_kind::program &&
+		                identify(t64) == media_kind::tape && identify(prg) == media_kind::program,
+		            "identify tells a disk, tune, cartridge, P00, tape and program apart");
+		tests.check(identify(cassette) == media_kind::program &&
+		                identify(std::vector<uint8_t>(65539)) == media_kind::unknown &&
+		                identify({}) == media_kind::unknown,
+		            "identify takes a small file with no signature for a program, and nothing else");
+
+		machine m;
+		tests.check(m.autostart(std::vector<uint8_t>(65539)).error() == error::unrecognised &&
+		                m.autostart({}).error() == error::empty,
+		            "autostart says why it cannot start a file");
 	}
 
 	std::cout << "lib64: " << tests.checks << " checks, " << tests.failures << " failed\n";

@@ -26,7 +26,7 @@
 // core walk the instruction stream identically. 0 marks a JAM/KIL.
 
 // clang-format off
-const opcode opcodes[256] =
+const lib64::opcode lib64::opcodes[256] =
 {
 	"00", 2, "BRK", "implied", // BRK (the 6502 skips the byte after the opcode)
 	"01", 2, "ORA", "($indirect,X)", // ORA ($00,X)

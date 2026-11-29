@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstring>
 
+using namespace lib64;
+
 // ===========================================================================
 // Shared waveform + combined-waveform pulldown tables
 // ===========================================================================
@@ -125,7 +127,7 @@ namespace
 	}
 }
 
-void sid_init_tables()
+void lib64::sid_init_tables()
 {
 	static const bool built = []
 	{

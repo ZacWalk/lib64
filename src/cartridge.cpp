@@ -9,6 +9,8 @@
 #include <cstring>
 #include <utility>
 
+using namespace lib64;
+
 namespace
 {
 	uint16_t be16(const uint8_t* p)
@@ -26,25 +28,28 @@ namespace
 	constexpr size_t max_banks = 512;
 }
 
-bool cartridge::load(const uint8_t* bytes, const size_t length)
+result<> cartridge::load(const std::span<const uint8_t> image)
 {
 	// Parse into a fresh cartridge and adopt it only once it is valid: a malformed
 	// image must leave the inserted cartridge, and the program running from it,
 	// untouched.
 	cartridge parsed;
-	if (!parsed.parse(bytes, length)) return false;
+	if (const auto parsing = parsed.parse(image); !parsing) return parsing;
 	*this = std::move(parsed);
-	return true;
+	return {};
 }
 
-bool cartridge::parse(const uint8_t* bytes, const size_t length)
+result<> cartridge::parse(const std::span<const uint8_t> image)
 {
-	if (!bytes || length < 0x40) return false;
-
-	if (std::memcmp(bytes, "C64 CARTRIDGE   ", 16) != 0) return false;
+	const auto* const bytes = image.data();
+	const auto length = image.size();
+	if (length == 0) return error::empty;
+	if (length < 16 || std::memcmp(bytes, "C64 CARTRIDGE   ", 16) != 0) return error::unrecognised;
+	if (length < 0x40) return error::truncated;
 
 	uint32_t header_length = be32(bytes + 0x10);
-	if (header_length < 0x40 || header_length > length) return false;
+	if (header_length < 0x40) return error::malformed;
+	if (header_length > length) return error::truncated;
 
 	hw_type = be16(bytes + 0x16);
 	exrom = bytes[0x18];
@@ -88,7 +93,8 @@ bool cartridge::parse(const uint8_t* bytes, const size_t length)
 		offset += packet_length;
 	}
 
-	if (banks.empty()) return false;
+	// No CHIP packet whole: a header and nothing to run, or a first packet cut short.
+	if (banks.empty()) return error::truncated;
 
 	enabled = true;
 	current_bank = 0;
@@ -100,7 +106,7 @@ bool cartridge::parse(const uint8_t* bytes, const size_t length)
 	}
 
 	update_bank_mapping();
-	return true;
+	return {};
 }
 
 void cartridge::eject()

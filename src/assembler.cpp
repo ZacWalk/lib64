@@ -16,6 +16,8 @@
 #include <unordered_map>
 #include <vector>
 
+using namespace lib64;
+
 namespace
 {
 	enum
@@ -559,7 +561,7 @@ namespace
 	}
 }
 
-assembler_result assemble(const std::string_view source)
+assembler_result lib64::assemble(const std::string_view source)
 {
 	std::vector<std::string> lines;
 	std::string current;

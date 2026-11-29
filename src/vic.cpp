@@ -2,23 +2,23 @@
 //
 // VIC-II raster renderer. Renders one raster line at a time into a 384x272
 // packed-RGB frame buffer, supporting every C64 graphics mode plus the eight
-// hardware sprites. Reads the live VIC state from its register file and its
-// memory as the chip sees it, so raster-split effects work when the CPU
-// changes registers mid-frame.
+// hardware sprites. Draws the line from the state tick_vic has brought the chip
+// to - the character row its bad lines fetched, the pixel row RC counts and the
+// sprites their DMA is fetching - and its registers as they stand halfway
+// across the line, so raster-split effects work when the CPU changes registers
+// mid-frame.
 
-#include "machine.h"
+#include "machine_state.h"
 #include "vic.h"
 
 #include <cstring>
 
-// clang-format off
-const uint32_t vic_palette[16] = {
-	0x000000, 0xFFFFFF, 0x68372B, 0x70A4B2,
-	0x6F3D86, 0x588D43, 0x352879, 0xB8C76F,
-	0x6F4F25, 0x433900, 0x9A6759, 0x444444,
-	0x6C6C6C, 0x9AD284, 0x6C5EB5, 0x959595,
-};
-// clang-format on
+using namespace lib64;
+
+std::span<const uint8_t, 4096> lib64::character_rom() noexcept
+{
+	return std::span<const uint8_t, 4096>(rom_chars);
+}
 
 namespace
 {
@@ -57,40 +57,76 @@ namespace
 		}
 	};
 
-	struct line_context
+	vic_memory memory_of(const machine_state* s)
 	{
-		vic_memory mem;
-		const uint8_t* regs;
-		const uint8_t* colour;
-		uint32_t* line;  // this raster line of the frame buffer
-		uint8_t* fgmask; // 1 where the graphics are foreground, for sprite collisions
-		int screen;      // video matrix, within the bank
-		int chars;       // character generator, within the bank
-		int bitmap;      // bitmap, within the bank
-		int row;         // character row, 0-24
-		int pixel_y;     // line within the row, 0-7
-		int scroll_x;
-	};
-
-	line_context make_context(const machine_state* s, uint32_t* line, uint8_t* fgmask)
-	{
-		const uint8_t* regs = s->vic.regs;
 		// VIC bank from CIA2 port A bits 0-1, inverted. Lines set to input float
 		// high, which is why a machine that has not programmed the DDR yet (a bare
 		// reset) sees bank 0.
 		const int port_a = (s->cia2.regs[0] & s->cia2.regs[2]) | (0xFF & ~s->cia2.regs[2]);
 		const bool ultimax = s->cart.enabled && s->cart.exrom == 1 && s->cart.game == 0;
+		return {s, (~port_a) & 0x03, ultimax};
+	}
+
+	// The video matrix, within the bank.
+	int screen_of(const uint8_t* regs)
+	{
+		return ((regs[0x18] >> 4) & 0x0F) * 0x0400;
+	}
+
+	// The c-data of a line in idle state: no cells fetched, so every bit is 0.
+	constexpr uint8_t idle_cells[40] = {};
+
+	struct line_context
+	{
+		vic_memory mem;
+		const uint8_t* regs;
+		uint32_t* line;         // this raster line of the frame buffer
+		uint8_t* fgmask;        // 1 where the graphics are foreground, for sprite collisions
+		const uint8_t* codes;   // each cell's screen code, or a bitmap cell's two colours
+		const uint8_t* colours; // each cell's colour RAM nybble
+		uint8_t graphics[40];   // each cell's pixels, as its g-access reads them
+		int scroll_x;
+	};
+
+	line_context make_context(const machine_state* s, uint32_t* line, uint8_t* fgmask)
+	{
+		const vic_chip& v = s->vic;
+		const uint8_t* regs = v.regs;
 
 		line_context c{};
-		c.mem = {s, (~port_a) & 0x03, ultimax};
+		c.mem = memory_of(s);
 		c.regs = regs;
-		c.colour = s->color_ram;
 		c.line = line;
 		c.fgmask = fgmask;
-		c.screen = ((regs[0x18] >> 4) & 0x0F) * 0x0400;
-		c.chars = ((regs[0x18] >> 1) & 0x07) * 0x0800;
-		c.bitmap = (regs[0x18] & 0x08) ? 0x2000 : 0x0000;
 		c.scroll_x = regs[0x16] & 0x07;
+
+		// The g-accesses: in display state the character generator at each cell's
+		// code, or the bitmap at the cell VC counts, in the pixel row RC counts; in
+		// idle state the last byte of the bank. ECM holds address lines 9 and 10 low.
+		const bool ecm = (regs[VIC_CTRL1 & 0x3F] & 0x40) != 0;
+		const bool bmm = (regs[VIC_CTRL1 & 0x3F] & 0x20) != 0;
+		const int mask = ecm ? 0x39FF : 0x3FFF;
+		if (!v.display)
+		{
+			c.codes = idle_cells;
+			c.colours = idle_cells;
+			std::memset(c.graphics, c.mem(mask), sizeof(c.graphics));
+			return c;
+		}
+
+		c.codes = v.matrix;
+		c.colours = v.matrix_colour;
+		if (bmm)
+		{
+			const int bitmap = (regs[0x18] & 0x08) ? 0x2000 : 0x0000;
+			for (int col = 0; col < 40; col++)
+				c.graphics[col] = c.mem((bitmap + ((v.vc + col) & 0x3FF) * 8 + v.rc) & mask);
+		}
+		else
+		{
+			const int chars = ((regs[0x18] >> 1) & 0x07) * 0x0800;
+			for (int col = 0; col < 40; col++) c.graphics[col] = c.mem((chars + v.matrix[col] * 8 + v.rc) & mask);
+		}
 		return c;
 	}
 
@@ -101,40 +137,36 @@ namespace
 		if (foreground) c.fgmask[x] = 1;
 	}
 
-	void render_standard_character(const line_context& c, const int code_mask)
+	void render_standard_character(const line_context& c)
 	{
 		for (int col = 0; col < 40; col++)
 		{
-			const int cell = c.row * 40 + col;
-			const int code = c.mem(c.screen + cell) & code_mask;
-			const uint32_t colour = vic_palette[c.colour[cell] & 0x0F];
-			const uint8_t bits = c.mem(c.chars + code * 8 + c.pixel_y);
+			const uint32_t colour = palette[c.colours[col] & 0x0F];
+			const uint8_t bits = c.graphics[col];
 			const int x0 = BORDER_X + col * 8 + c.scroll_x;
 			for (int px = 0; px < 8; px++)
 				if (bits & (0x80 >> px)) plot(c, x0 + px, colour, true);
 		}
 	}
 
-	void render_multicolor_character(const line_context& c, const int code_mask)
+	void render_multicolor_character(const line_context& c)
 	{
 		const uint32_t bg[3] = {
-			vic_palette[c.regs[0x21] & 0x0F],
-			vic_palette[c.regs[0x22] & 0x0F],
-			vic_palette[c.regs[0x23] & 0x0F],
+			palette[c.regs[0x21] & 0x0F],
+			palette[c.regs[0x22] & 0x0F],
+			palette[c.regs[0x23] & 0x0F],
 		};
 
 		for (int col = 0; col < 40; col++)
 		{
-			const int cell = c.row * 40 + col;
-			const int code = c.mem(c.screen + cell) & code_mask;
-			const uint8_t colour_ram = c.colour[cell];
-			const uint8_t bits = c.mem(c.chars + code * 8 + c.pixel_y);
+			const uint8_t colour_ram = c.colours[col];
+			const uint8_t bits = c.graphics[col];
 			const int x0 = BORDER_X + col * 8 + c.scroll_x;
 
 			if ((colour_ram & 0x08) == 0)
 			{
 				// Colour RAM bit 3 clear: this cell is a hires character.
-				const uint32_t colour = vic_palette[colour_ram & 0x07];
+				const uint32_t colour = palette[colour_ram & 0x07];
 				for (int px = 0; px < 8; px++)
 					if (bits & (0x80 >> px)) plot(c, x0 + px, colour, true);
 				continue;
@@ -143,7 +175,7 @@ namespace
 			for (int pair = 0; pair < 4; pair++)
 			{
 				const int value = (bits >> (6 - pair * 2)) & 0x03;
-				const uint32_t colour = value == 3 ? vic_palette[colour_ram & 0x07] : bg[value];
+				const uint32_t colour = value == 3 ? palette[colour_ram & 0x07] : bg[value];
 				// Pairs 10 and 11 are foreground for collisions; 00 and 01 are not.
 				plot(c, x0 + pair * 2, colour, value >= 2);
 				plot(c, x0 + pair * 2 + 1, colour, value >= 2);
@@ -155,11 +187,10 @@ namespace
 	{
 		for (int col = 0; col < 40; col++)
 		{
-			const int cell = c.row * 40 + col;
-			const uint8_t colours = c.mem(c.screen + cell);
-			const uint32_t fg = vic_palette[(colours >> 4) & 0x0F];
-			const uint32_t bg = vic_palette[colours & 0x0F];
-			const uint8_t bits = c.mem(c.bitmap + cell * 8 + c.pixel_y);
+			const uint8_t colours = c.codes[col];
+			const uint32_t fg = palette[(colours >> 4) & 0x0F];
+			const uint32_t bg = palette[colours & 0x0F];
+			const uint8_t bits = c.graphics[col];
 			const int x0 = BORDER_X + col * 8 + c.scroll_x;
 			for (int px = 0; px < 8; px++)
 			{
@@ -171,25 +202,24 @@ namespace
 
 	void render_multicolor_bitmap(const line_context& c)
 	{
-		const uint32_t bg0 = vic_palette[c.regs[0x21] & 0x0F];
+		const uint32_t bg0 = palette[c.regs[0x21] & 0x0F];
 
 		for (int col = 0; col < 40; col++)
 		{
-			const int cell = c.row * 40 + col;
-			const uint8_t colours = c.mem(c.screen + cell);
-			const uint32_t palette[4] = {
+			const uint8_t colours = c.codes[col];
+			const uint32_t pair_colours[4] = {
 				bg0,
-				vic_palette[(colours >> 4) & 0x0F],
-				vic_palette[colours & 0x0F],
-				vic_palette[c.colour[cell] & 0x0F],
+				palette[(colours >> 4) & 0x0F],
+				palette[colours & 0x0F],
+				palette[c.colours[col] & 0x0F],
 			};
-			const uint8_t bits = c.mem(c.bitmap + cell * 8 + c.pixel_y);
+			const uint8_t bits = c.graphics[col];
 			const int x0 = BORDER_X + col * 8 + c.scroll_x;
 			for (int pair = 0; pair < 4; pair++)
 			{
 				const int value = (bits >> (6 - pair * 2)) & 0x03;
-				plot(c, x0 + pair * 2, palette[value], value >= 2);
-				plot(c, x0 + pair * 2 + 1, palette[value], value >= 2);
+				plot(c, x0 + pair * 2, pair_colours[value], value >= 2);
+				plot(c, x0 + pair * 2 + 1, pair_colours[value], value >= 2);
 			}
 		}
 	}
@@ -197,18 +227,17 @@ namespace
 	void render_extended_background(const line_context& c)
 	{
 		const uint32_t bg[4] = {
-			vic_palette[c.regs[0x21] & 0x0F],
-			vic_palette[c.regs[0x22] & 0x0F],
-			vic_palette[c.regs[0x23] & 0x0F],
-			vic_palette[c.regs[0x24] & 0x0F],
+			palette[c.regs[0x21] & 0x0F],
+			palette[c.regs[0x22] & 0x0F],
+			palette[c.regs[0x23] & 0x0F],
+			palette[c.regs[0x24] & 0x0F],
 		};
 
 		for (int col = 0; col < 40; col++)
 		{
-			const int cell = c.row * 40 + col;
-			const int code = c.mem(c.screen + cell);
-			const uint32_t fg = vic_palette[c.colour[cell] & 0x0F];
-			const uint8_t bits = c.mem(c.chars + (code & 0x3F) * 8 + c.pixel_y);
+			const int code = c.codes[col];
+			const uint32_t fg = palette[c.colours[col] & 0x0F];
+			const uint8_t bits = c.graphics[col];
 			const int x0 = BORDER_X + col * 8 + c.scroll_x;
 			for (int px = 0; px < 8; px++)
 			{
@@ -218,21 +247,22 @@ namespace
 		}
 	}
 
-	void render_sprites(machine_state* s, const line_context& c, const int raster_line)
+	// The sprites tick_vic turned on for this line, each from the row its DMA
+	// fetched at the end of the line before.
+	void render_sprites(machine_state* s, const line_context& c)
 	{
 		uint8_t* const regs = s->vic.regs;
-		const uint8_t sprite_enable = regs[0x15];
-		if (sprite_enable == 0) return;
+		const uint8_t shown = s->vic.sprite_shown;
+		if (shown == 0) return;
 
 		int8_t* collision = s->sprite_collision;
 		std::memset(collision, 0xFF, VIC_FB_WIDTH);
 
 		const uint8_t x_expand = regs[0x1D];
-		const uint8_t y_expand = regs[0x17];
 		const uint8_t multicolor = regs[0x1C];
 		const uint8_t priority = regs[0x1B];
-		const uint32_t mc0 = vic_palette[regs[0x25] & 0x0F];
-		const uint32_t mc1 = vic_palette[regs[0x26] & 0x0F];
+		const uint32_t mc0 = palette[regs[0x25] & 0x0F];
+		const uint32_t mc1 = palette[regs[0x26] & 0x0F];
 
 		// A collision latches even when the sprite is drawn behind the graphics, so
 		// compare the registers either side of the whole scanline and raise the
@@ -244,21 +274,15 @@ namespace
 		for (int sprite = 7; sprite >= 0; sprite--)
 		{
 			const uint8_t bit = static_cast<uint8_t>(1 << sprite);
-			if (!(sprite_enable & bit)) continue;
-
-			// A sprite at Y is drawn from raster Y + 1.
-			const bool y_exp = (y_expand & bit) != 0;
-			const int row_in_sprite = raster_line - (regs[0x01 + sprite * 2] + 1);
-			if (row_in_sprite < 0 || row_in_sprite >= (y_exp ? 42 : 21)) continue;
+			if (!(shown & bit)) continue;
 
 			int vic_x = regs[0x00 + sprite * 2] | ((regs[0x10] & bit) ? 0x100 : 0);
 			if (vic_x >= SPRITE_X_WRAP) continue;
 			if (vic_x >= SPRITE_X_WRAP - 48) vic_x -= SPRITE_X_WRAP;
 			const int sprite_x = vic_x - 24 + BORDER_X;
 
-			const int row = y_exp ? row_in_sprite / 2 : row_in_sprite;
-			const int data = c.mem(c.screen + 0x03F8 + sprite) * 64 + row * 3;
-			const uint32_t colour = vic_palette[regs[0x27 + sprite] & 0x0F];
+			const uint8_t* const data = s->vic.sprite_data[sprite];
+			const uint32_t colour = palette[regs[0x27 + sprite] & 0x0F];
 			const bool is_mc = (multicolor & bit) != 0;
 			const bool behind = (priority & bit) != 0;
 			const int x_step = (x_expand & bit) ? 2 : 1;
@@ -277,7 +301,7 @@ namespace
 
 			for (int byte_col = 0; byte_col < 3; byte_col++)
 			{
-				const uint8_t bits = c.mem(data + byte_col);
+				const uint8_t bits = data[byte_col];
 				if (is_mc)
 				{
 					for (int pair = 0; pair < 4; pair++)
@@ -312,14 +336,38 @@ namespace
 	}
 }
 
-void vic_render_scanline(machine_state* s, const int raster_line)
+void lib64::vic_fetch_sprite(machine_state* s, const int sprite)
 {
+	vic_chip& v = s->vic;
+	const vic_memory mem = memory_of(s);
+	const int data = mem(screen_of(v.regs) + 0x03F8 + sprite) * 64;
+	for (int i = 0; i < 3; i++) v.sprite_data[sprite][i] = mem(data + ((v.sprite_mc[sprite] + i) & 63));
+}
+
+void lib64::vic_render_scanline(machine_state* s, const int raster_line)
+{
+	vic_chip& v = s->vic;
+	const uint8_t* regs = v.regs;
+
+	// A bad line's c-accesses read the row's 40 cells, which the lines after it
+	// draw until the next bad line, in the border as much as in the window.
+	if (v.bad_line)
+	{
+		const vic_memory mem = memory_of(s);
+		const int screen = screen_of(regs);
+		for (int col = 0; col < 40; col++)
+		{
+			const int cell = (v.vc + col) & 0x3FF;
+			v.matrix[col] = mem(screen + cell);
+			v.matrix_colour[col] = s->color_ram[cell] & 0x0F;
+		}
+	}
+
 	const int canvas_y = raster_line - VIC_FIRST_VISIBLE_RASTER;
 	if (canvas_y < 0 || canvas_y >= VIC_FB_HEIGHT) return;
 
-	const uint8_t* regs = s->vic.regs;
 	uint32_t* line = s->framebuffer + canvas_y * VIC_FB_WIDTH;
-	const uint32_t border = vic_palette[regs[0x20] & 0x0F];
+	const uint32_t border = palette[regs[0x20] & 0x0F];
 
 	// The vertical window is rows 51-250, or 55-246 with RSEL clear, and DEN
 	// clear keeps the border down all frame. The border covers the sprites too.
@@ -334,38 +382,30 @@ void vic_render_scanline(machine_state* s, const int raster_line)
 		return;
 	}
 
-	const uint32_t background = vic_palette[regs[0x21] & 0x0F];
+	const uint32_t background = palette[regs[0x21] & 0x0F];
 	for (int x = 0; x < VIC_FB_WIDTH; x++) line[x] = background;
 	std::memset(s->fg_mask, 0, VIC_FB_WIDTH);
 
-	// YSCROLL 3 is the neutral position: the first badline is raster 0x30+YSCROLL,
-	// so the KERNAL default of 3 starts screen row 0 at the top of the window.
-	const int yscroll = regs[VIC_CTRL1 & 0x3F] & 0x07;
-	const int adjusted_y = screen_y - (yscroll - 3);
-	line_context c = make_context(s, line, s->fg_mask);
+	// Which row and which of its pixel rows the line shows is the bad lines'
+	// doing: YSCROLL 3 puts the first on raster 51, starting row 0 at the top of
+	// the window, and a line in idle state draws the byte at $3FFF.
+	const line_context c = make_context(s, line, s->fg_mask);
+	const bool ecm = (regs[VIC_CTRL1 & 0x3F] & 0x40) != 0;
+	const bool bmm = (regs[VIC_CTRL1 & 0x3F] & 0x20) != 0;
+	const bool mcm = (regs[VIC_CTRL2 & 0x3F] & 0x10) != 0;
 
-	if (adjusted_y >= 0 && adjusted_y < SCREEN_H)
-	{
-		c.row = adjusted_y >> 3;
-		c.pixel_y = adjusted_y & 7;
+	if (bmm && mcm) render_multicolor_bitmap(c);
+	else if (bmm) render_standard_bitmap(c);
+	else if (ecm && !mcm) render_extended_background(c);
+	else if (mcm) render_multicolor_character(c);
+	else render_standard_character(c);
 
-		const bool ecm = (regs[VIC_CTRL1 & 0x3F] & 0x40) != 0;
-		const bool bmm = (regs[VIC_CTRL1 & 0x3F] & 0x20) != 0;
-		const bool mcm = (regs[VIC_CTRL2 & 0x3F] & 0x10) != 0;
+	// ECM with BMM or MCM is invalid: the chip still fetches, so sprites
+	// still collide with the graphics, but it draws them black.
+	if (ecm && (bmm || mcm))
+		for (int x = BORDER_X; x < BORDER_X + SCREEN_W; x++) line[x] = palette[0];
 
-		if (bmm && mcm) render_multicolor_bitmap(c);
-		else if (bmm) render_standard_bitmap(c);
-		else if (ecm && !mcm) render_extended_background(c);
-		else if (mcm) render_multicolor_character(c, ecm ? 0x3F : 0xFF);
-		else render_standard_character(c, 0xFF);
-
-		// ECM with BMM or MCM is invalid: the chip still fetches, so sprites
-		// still collide with the graphics, but it draws them black.
-		if (ecm && (bmm || mcm))
-			for (int x = BORDER_X; x < BORDER_X + SCREEN_W; x++) line[x] = vic_palette[0];
-	}
-
-	render_sprites(s, c, raster_line);
+	render_sprites(s, c);
 
 	// The side borders, over everything. CSEL clear narrows the window to 38
 	// columns, seven pixels in on the left and nine on the right.

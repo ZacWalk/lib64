@@ -5,11 +5,13 @@
 
 #include "debug.h"
 
-#include "machine.h"
+#include "machine_state.h"
 #include "opcodes.h"
 
 #include <cstdio>
 #include <cstring>
+
+using namespace lib64;
 
 namespace
 {
@@ -76,7 +78,7 @@ namespace
 	}
 }
 
-int disassemble_6502(const uint16_t address, const uint8_t bytes[3], char* out, const size_t out_size)
+int lib64::disassemble_6502(const uint16_t address, const uint8_t bytes[3], char* out, const size_t out_size)
 {
 	const opcode& op = opcodes[bytes[0]];
 	// A JAM has no length; report 1 so callers walking a listing keep advancing.
@@ -110,7 +112,7 @@ int disassemble_6502(const uint16_t address, const uint8_t bytes[3], char* out, 
 	return length;
 }
 
-uint8_t debug_peek(const machine_state* s, const uint16_t address)
+uint8_t lib64::debug_peek(const machine_state* s, const uint16_t address)
 {
 	if (s->raw_ram) return s->RAM[address];
 
@@ -133,7 +135,7 @@ uint8_t debug_peek(const machine_state* s, const uint16_t address)
 	}
 }
 
-void debug_capture(const machine_state* s, debug_state& out)
+void lib64::debug_capture(const machine_state* s, debug_snapshot& out)
 {
 	out.pc = s->cpu.pc;
 	out.a = s->cpu.a;
@@ -229,22 +231,17 @@ void debug_capture(const machine_state* s, debug_state& out)
 		}
 	}
 
-	out.disasm_count = 0;
+	out.disassembly_count = 0;
 	out.current = 0;
 	uint16_t address = static_cast<uint16_t>(start);
-	for (int i = 0; i < DEBUG_DISASM_LINES; i++)
+	for (int i = 0; i < disassembly_lines; i++)
 	{
-		disasm_line& line = out.disasm[i];
+		disassembly_line& line = out.disassembly[i];
 		line.address = address;
 		for (int b = 0; b < 3; b++) line.bytes[b] = debug_peek(s, static_cast<uint16_t>(address + b));
 		line.length = static_cast<uint8_t>(disassemble_6502(address, line.bytes, line.text, sizeof(line.text)));
 		if (address == s->cpu.pc) out.current = i;
 		address = static_cast<uint16_t>(address + line.length);
-		out.disasm_count = i + 1;
+		out.disassembly_count = i + 1;
 	}
-}
-
-void machine::capture_debug(debug_state& out) const
-{
-	debug_capture(_state, out);
 }

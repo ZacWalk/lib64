@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: "lib64"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Zac"
+    family-names: "Walker"
+    alias: "ZacWalk"
+    website: "https://github.com/ZacWalk"
+repository-code: "https://github.com/ZacWalk/lib64"
+abstract: >-
+  lib64 is a compact Commodore 64 emulator packaged as a C++20 static library,
+  plus a small desktop app for Windows and Linux. The library is platform
+  independent and does no file I/O: the host supplies bytes, and the library
+  returns a frame buffer and audio samples. Diffractor embeds it to play SID
+  tunes and to run disks, tapes, cartridges and programs.
+keywords:
+  - "Commodore 64"
+  - "C64"
+  - "emulator"
+  - "SID"
+  - "C++20"
+license: MIT
