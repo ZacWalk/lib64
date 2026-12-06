@@ -2,8 +2,8 @@
 
 [![Build](https://github.com/ZacWalk/lib64/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/lib64/actions/workflows/build.yml)
 
-A compact Commodore 64 emulator packaged as a C++20 static library, plus a small
-desktop app for Windows and Linux on the shared libdesktop platform layer.
+A compact Commodore 64 emulator packaged as a C++23 static library, plus a small
+desktop app for Windows, Linux and macOS on the shared libdesktop platform layer.
 
 The library is platform independent and does no file I/O: the host supplies
 bytes and gets back a frame buffer and audio samples. Diffractor and ImageWalker
@@ -11,9 +11,13 @@ embed it to play SID tunes, run disks, tapes, cartridges and programs, and list
 what they hold, sharing the [host library](#the-host-library) that runs it live
 on a libdesktop desktop.
 
-![lib64's host app playing Commando, a Commodore 64 game](docs/screenshot.png)
+![lib64 in Play mode running Karaja, a Commodore 64 assembly game](docs/screenshot.png)
 
-*Commando (Elite, 1985), started from its disk image, in play.*
+*Play mode: Karaja, assembled from 6502 source and running live.*
+
+![lib64 in Advanced Debugger mode stopped at a raster-IRQ sprite multiplexer breakpoint in Karaja](docs/screenshot-debug.png)
+
+*Advanced Debugger mode: stopped at a symbolic breakpoint (`IRQ_ADV`, `karaja.asm:367`) with raster-line and sprite bounding-box overlays, live CPU/VIC/CIA/SID telemetry, and syntax-highlighted 6502 source.*
 
 ## What it emulates
 
@@ -28,10 +32,15 @@ on a libdesktop desktop.
 | Disk | `.d64`, `.d71` and `.d81` as device 8, served through the KERNAL's LOAD |
 
 It also starts a disk's file, a `.prg`, a `.p00` or a `.t64` as a user would,
-and lists any of them as the C64 lists a directory. Not emulated: the IEC serial
-bus, so a program that brings its own fastloader gets no disk; SAVE, and reading
-a disk file through `OPEN`; and timing within an instruction.
-[docs/design.md](docs/design.md#what-it-emulates) has the detail.
+lists any of them as the C64 lists a directory, assembles 6502 `.asm` projects,
+tokenizes `.bas` BASIC V2 programs, and provides zero-overhead-when-off
+debugging (breakpoints, watchpoints, trace, cycle profiling and state
+snapshots). The desktop app offers three view modes — **Play**, **Simple
+Debugger**, and **Advanced Debugger** — plus an MCP server (`-mcp`) for coding
+agents. Not emulated: the IEC serial bus, so a program that brings its own
+fastloader gets no disk; SAVE, and reading a disk file through `OPEN`; and
+timing within an instruction. [docs/design.md](docs/design.md#what-it-emulates)
+has the detail.
 
 ## Using it
 
@@ -51,12 +60,14 @@ target_link_libraries(app PRIVATE lib64::lib64)
 
 | Header | What it gives a host, in `namespace lib64` |
 |--------|--------------------------------------------|
-| `lib64/machine.h` | `machine`: a frame at a time, its picture and sound, keys and joysticks, starting a file as a user would (`autostart`, or `autostart_disk`, `autostart_prg`, `load_prg`, `load_crt`, `insert_disk`), SID tunes (`load_sid`, `sid_select_song`) and read-only snapshots for a monitor |
+| `lib64/machine.h` | `machine`: frame-by-frame emulation, picture and audio, keys and joysticks, `autostart` / `load_prg` / `load_crt` / `insert_disk` / `load_sid`, multi-space `peek`/`poke`, breakpoints/watchpoints/stepping/profiling, and `save_snapshot`/`restore_snapshot` |
 | `lib64/keyboard.h` | `key`, the C64's keys by name; `key_positions`, a key's place in the keyboard matrix - one position, or the left shift's and its own for a key the C64 types shifted, such as F2 or cursor up; `key_for_character`, the key that types a character |
 | `lib64/media.h` | `identify`, telling a disk, tape, cartridge, program or SID tune apart; a disk's or a tape's directory, and its files in PRG form |
 | `lib64/listing.h` | `list_media`, listing any of them as the C64 lists a directory; `draw_listing`, drawing the listing in the C64's characters |
 | `lib64/sid.h` | `read_sid_tune`, a tune's header read without playing it; the clocks; `sid_snapshot`, what a SID monitor shows |
-| `lib64/debug.h` | `debug_snapshot`, what a debugger shows: the CPU, banking, VIC-II, CIA and SID, and a disassembly window |
+| `lib64/debug.h` | `debug_snapshot`, what a debugger shows (CPU, banking, vectors, VIC-II with 8 sprites, CIA, SID and disassembly), plus breakpoints, watchpoints, trace and cycle profiling |
+| `lib64/assembler.h` | `assemble` and `make_prg`: a two-pass 6502 assembler returning machine code, segments, symbols, a source-line map and diagnostics |
+| `lib64/basic.h` | `tokenize_basic`: tokenizes numbered Commodore BASIC V2 listings (including `{CLR}`-style PETSCII control codes) into `$0801` PRGs |
 | `lib64/video.h` | The frame's size and format - 384x272 pixels of `0x00RRGGBB` - the palette and the character ROM |
 | `lib64/result.h` | `result<T>` and `error`: how every call that can fail says why |
 | `lib64/version.h` | `LIB64_VERSION_MAJOR`, `_MINOR`, `_PATCH` and `_STRING`, generated from the project's version |
@@ -118,18 +129,18 @@ has the detail.
 
 ## Building and testing
 
-On Windows (Visual Studio, x64 and x86) the vendored
-[dd](https://github.com/ZacWalk/dd) driver, run from PowerShell 7.4+, finds
-Visual Studio; on Linux, GCC 13 builds through CMake's presets:
+On Windows (Visual Studio, x64 and x86), Linux (GCC 13) and macOS (Clang),
+`dd.ps1` (Windows) and `./dd` (Linux/macOS) drive `CMakePresets.json` to build
+and run the headless suites:
 
 ```powershell
-.\dd.ps1 build                    # Debug and Release
-.\dd.ps1 test --label headless    # build both, then run the suites with no visible UI
-.\dd.ps1 run                      # build Release, then wait for the app to exit
+.\dd.ps1 build               # Debug and Release
+.\dd.ps1 test -L headless    # build both, then run the suites with no visible UI
+.\dd.ps1 run                 # build Release, then wait for the app to exit
 ```
 
 ```bash
-cmake --preset linux-release && cmake --build --preset linux-release
+cmake --preset linux-release && cmake --build --preset linux-release   # or arm64-macos-release / x64-macos-release
 ctest --preset linux-release
 ./bin/app8bit64r                  # start the app
 ```
@@ -144,8 +155,10 @@ ctest --preset linux-release
   host library and app, and what each part leaves out.
 - [docs/building.md](docs/building.md) - building and testing on Windows and
   Linux, and the test suite's toolbox.
-- [docs/app.md](docs/app.md) - the desktop app: opening media, menus, keys,
-  settings and its agent session.
+- [docs/app.md](docs/app.md) - the desktop app: opening media and `.asm`/`.bas`
+  source files, Play/Simple/Advanced debugger modes, menus, keys and settings.
+- [docs/mcp.md](docs/mcp.md) - registering and driving lib64 as an MCP server
+  and 6502 assembly debugging workbench.
 - [AGENTS.md](AGENTS.md) - rules for contributors and coding agents.
 
 ## Licence

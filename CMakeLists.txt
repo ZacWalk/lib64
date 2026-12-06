@@ -2,13 +2,25 @@ cmake_minimum_required(VERSION 3.21)
 
 project(lib64 LANGUAGES CXX VERSION 0.1.0)
 
-# The emulator core is standard C++20 with no platform surface: it builds with
-# MSVC on Windows (x64, x86, ARM64) and GCC on Linux. The app builds on Windows
-# and Linux, and neither the app nor the suite is built when another project
-# brings lib64 in through add_subdirectory or FetchContent.
+# Release builds are compiled for speed. A release preset that builds RelWithDebInfo for its PDBs would otherwise have
+# CMake downgrade /O2's implied /Ob2 to /Ob1, limiting inlining to functions marked inline. Replaced rather than
+# appended, since appending /Ob2 leaves both on the command line and makes every compile report D9025.
+if(MSVC)
+    foreach(lang IN ITEMS C CXX)
+        if(DEFINED CMAKE_${lang}_FLAGS_RELWITHDEBINFO)
+            string(REGEX REPLACE "(^| )/Ob1( |$)" "\\1/Ob2\\2"
+                CMAKE_${lang}_FLAGS_RELWITHDEBINFO "${CMAKE_${lang}_FLAGS_RELWITHDEBINFO}")
+        endif()
+    endforeach()
+endif()
+
+# The emulator core is standard C++23 with no platform surface: it builds with
+# MSVC on Windows (x64, x86, ARM64), GCC on Linux and Clang on macOS. The app
+# builds on Windows, Linux and macOS, and neither the app nor the suite is built
+# when another project brings lib64 in through add_subdirectory or FetchContent.
 include(CMakeDependentOption)
 cmake_dependent_option(LIB64_BUILD_APP "Build the desktop app" ON
-    "WIN32 OR CMAKE_SYSTEM_NAME STREQUAL Linux;PROJECT_IS_TOP_LEVEL" OFF)
+    "WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL Linux;PROJECT_IS_TOP_LEVEL" OFF)
 
 if(LIB64_BUILD_APP)
     # libdesktop's pin is in cmake/dd-dependencies.json. A sibling ../libdesktop checkout is built in its place when
@@ -16,7 +28,7 @@ if(LIB64_BUILD_APP)
     # app needs it, so it is declared for this recipe rather than loaded with every dependency.
     option(DD_SIBLINGS "Build a dependency from the sibling checkout its declaration names, where one exists" ON)
     include(FetchContent)
-    include("${CMAKE_CURRENT_SOURCE_DIR}/.dd/dependencies.cmake")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies.cmake")
     dd_dependency_arguments("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json" libdesktop libdesktop_acquisition)
     FetchContent_Declare(libdesktop ${libdesktop_acquisition})
     FetchContent_MakeAvailable(libdesktop)
@@ -42,6 +54,8 @@ endif()
 # The emulator core: no platform surface, so the tests can drive it headlessly.
 # A host sees include/ alone; src/ is the library's own.
 add_library(lib64 STATIC
+    include/lib64/assembler.h
+    include/lib64/basic.h
     include/lib64/debug.h
     include/lib64/keyboard.h
     include/lib64/listing.h
@@ -51,6 +65,7 @@ add_library(lib64 STATIC
     include/lib64/sid.h
     include/lib64/video.h
     src/assembler.cpp
+    src/basic.cpp
     src/cartridge.cpp
     src/cpu.cpp
     src/debug.cpp
@@ -71,7 +86,7 @@ add_library(lib64::lib64 ALIAS lib64)
 configure_file(cmake/version.h.in "${PROJECT_BINARY_DIR}/include/lib64/version.h" @ONLY)
 target_sources(lib64 PRIVATE "${PROJECT_BINARY_DIR}/include/lib64/version.h")
 
-target_compile_features(lib64 PUBLIC cxx_std_20)
+target_compile_features(lib64 PUBLIC cxx_std_23)
 target_include_directories(lib64
     PUBLIC
         "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
@@ -91,7 +106,7 @@ if(TARGET libdesktop::platform)
         host/src/sid_render.cpp
     )
     add_library(lib64::host ALIAS lib64_host)
-    target_compile_features(lib64_host PUBLIC cxx_std_20)
+    target_compile_features(lib64_host PUBLIC cxx_std_23)
     target_include_directories(lib64_host PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/host/include>")
     target_link_libraries(lib64_host PUBLIC lib64::lib64 libdesktop::platform)
     lib64_warnings(lib64_host)
@@ -183,5 +198,15 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         endif()
         # The app's agent session, driven as an agent drives it, out of sight.
         libdesktop_add_agent_test(app8bit LABELS "lib64;headless")
+        find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME app8bit-mcp
+                COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/test/test_mcp_session.py"
+                        "${libdesktop_SOURCE_DIR}/tools" "$<TARGET_FILE:app8bit>")
+            set_tests_properties(app8bit-mcp PROPERTIES LABELS "lib64;headless" TIMEOUT 120)
+            if(NOT WIN32)
+                set_tests_properties(app8bit-mcp PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIO_DRIVER=dummy")
+            endif()
+        endif()
     endif()
 endif()

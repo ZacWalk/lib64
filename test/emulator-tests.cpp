@@ -3,10 +3,11 @@
 // Headless behavioural test suite: 6502 CPU, VIC-II, CIA and assembler tests,
 // plus boot/BASIC/SID/disk checks and the command-line test runners.
 
+#include "lib64/assembler.h"
+#include "lib64/basic.h"
 #include "lib64/keyboard.h"
 #include "lib64/machine.h"
 #include "lib64/media.h"
-#include "assembler.h"
 #include "debug.h"
 #include "machine_state.h"
 #include "opcodes.h"
@@ -23,6 +24,7 @@
 #include <initializer_list>
 #include <iomanip>
 #include <iostream>
+#include <numbers>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -176,8 +178,8 @@ namespace
 
 	bool has_entry_starting_with(const disk_directory& directory, const std::string_view prefix)
 	{
-		return std::any_of(directory.entries.begin(), directory.entries.end(),
-		                   [prefix](const auto& entry) { return entry.filename.starts_with(prefix); });
+		return std::ranges::any_of(directory.entries,
+		                           [prefix](const auto& entry) { return entry.filename.starts_with(prefix); });
 	}
 
 	bool recognizes_empty_disk(const size_t image_size, const size_t header_offset, const disk_format expected_format)
@@ -502,6 +504,66 @@ namespace
 			cpu_test t;
 			t.run_prog(r.bytes);
 			tests.check(r.ok && t.x() == 0x05 && t.mem(0x0300) == 0x05, "ASM: assembled loop runs on the CPU");
+		}
+		{
+			// 64Ready dialect: bare directives, col-1 labels, pre-pass ZP equates, expressions, PETSCII ASCIIZ,
+			// multi-segment ORG, INCLUDE/INCBIN, and make_prg with a BASIC SYS stub.
+			const std::string src = "ZP_VAR = $10\n"
+									"BASE = $2000\n"
+									"SHAPES = BASE / 64\n"
+									"  ORG $0810\n"
+									"start\n"
+									"  LDA #SHAPES\n"
+									"  STA ZP_VAR\n"
+									"  LDA #<(msg+1)\n"
+									"  LDX #>(msg+1)\n"
+									"  INC ZP_VAR\n"
+									"  RTS\n"
+									"msg: ASCIIZ \"Hi\"\n"
+									"  FILL 3, $AA\n"
+									"  INCLUDE \"extra.asm\"\n"
+									"  ORG $0900\n"
+									"  INCBIN \"blob.bin\"\n";
+			assembler_options opts;
+			opts.filename = "main.asm";
+			opts.read_file = [](const std::string_view name) -> std::optional<std::vector<uint8_t>>
+			{
+				if (name == "extra.asm")
+				{
+					const std::string s = "extra_lbl: !byte $55\n";
+					return std::vector<uint8_t>(s.begin(), s.end());
+				}
+				if (name == "blob.bin") return std::vector<uint8_t>{0xDE, 0xAD};
+				return std::nullopt;
+			};
+			const auto r = assemble(src, opts);
+			// LDA #$80 (2) + STA $10 (2, ZP!) + LDA #< (2) + LDX #> (2) + INC $10 (2, ZP!) + RTS (1) = 11 bytes before msg
+			const bool zp_used = r.ok && r.bytes.size() >= 11 && r.bytes[2] == 0x85 && r.bytes[3] == 0x10 &&
+			                     r.bytes[8] == 0xE6 && r.bytes[9] == 0x10;
+			// ASCIIZ "Hi" -> PETSCII 'H' ($48), 'I' ($49), $00
+			const bool petscii_ok = r.ok && r.bytes.size() >= 17 && r.bytes[11] == 0x48 && r.bytes[12] == 0x49 &&
+			                        r.bytes[13] == 0x00 && r.bytes[14] == 0xAA && r.bytes[16] == 0xAA &&
+			                        r.bytes[17] == 0x55;
+			const bool segs_ok = r.ok && r.segments.size() == 2 && r.segments[0].origin == 0x0810 &&
+			                     r.segments[1].origin == 0x0900 &&
+			                     r.segments[1].bytes == std::vector<uint8_t>{0xDE, 0xAD};
+			const auto prg = make_prg(r.origin, r.bytes, true);
+			const bool stub_ok = prg.size() > r.bytes.size() && prg[0] == 0x01 && prg[1] == 0x08 && prg[6] == 0x9E;
+			tests.check(zp_used, "ASM: pre-pass equates select zero-page addressing and INC stays an opcode");
+			tests.check(petscii_ok && segs_ok && !r.symbols.empty() && !r.source_map.empty(),
+			            "ASM: PETSCII ASCIIZ, FILL, INCLUDE, INCBIN, segments, symbols and source map");
+			tests.check(stub_ok, "ASM: make_prg prepends tokenized 10 SYS stub at $0801");
+		}
+		{
+			// BASIC V2 tokenizer: sorts lines, expands {CLR}, supports ? -> PRINT, runs cleanly in machine.
+			const auto b = tokenize_basic("20 PRINT \"{CLR}OK\"\n10 ? 6*7\n");
+			tests.check(b.ok && b.line_count == 2 && b.prg.size() > 10 && b.prg[0] == 0x01 && b.prg[1] == 0x08,
+			            "BASIC: tokenizes and sorts numbered lines with PETSCII control codes");
+			machine m;
+			const auto started = m.autostart_prg(b.prg);
+			for (int f = 0; f < 400 && m.autostarting(); ++f) m.exec_frame();
+			for (int f = 0; f < 30; ++f) m.exec_frame();
+			tests.check(started && screen_contains(m, "OK"), "BASIC: tokenized program runs on the emulated C64");
 		}
 	}
 
@@ -981,7 +1043,7 @@ namespace
 				program.insert(program.end(), std::begin(store), std::end(store));
 				program.push_back(static_cast<uint8_t>(end & 0xFF));
 				program.push_back(static_cast<uint8_t>(end >> 8));
-				std::copy(program.begin(), program.end(), s.RAM + 0x0200);
+				std::ranges::copy(program, s.RAM + 0x0200);
 				s.cpu.pc = 0x0200;
 				s.render_enabled = true;
 				s.vic.raster_line = 100;
@@ -1016,7 +1078,7 @@ namespace
 			machine m;
 			auto& s = state(m);
 			const uint8_t program[] = {0xAD, 0x12, 0xD0, 0x85, 0x02, 0x4C, 0x05, 0x02}; // LDA $D012: STA $02
-			std::copy(std::begin(program), std::end(program), s.RAM + 0x0200);
+			std::ranges::copy(program, s.RAM + 0x0200);
 			s.cpu.pc = 0x0200;
 			s.vic.raster_line = 100;
 			s.vic.line_cycle = 61;
@@ -1043,7 +1105,7 @@ namespace
 				0xF0, 0xFB,       // BEQ: wait for line 0 to pass
 				0x4C, 0x00, 0x02, // JMP $0200
 			};
-			std::copy(std::begin(program), std::end(program), s.RAM + 0x0200);
+			std::ranges::copy(program, s.RAM + 0x0200);
 			s.cpu.pc = 0x0200;
 			m.set_render_enabled(true);
 			m.exec(3'000'000);
@@ -1085,7 +1147,7 @@ namespace
 			const auto end = static_cast<uint16_t>(0x0200 + program.size() - 1);
 			program.push_back(static_cast<uint8_t>(end & 0xFF));
 			program.push_back(static_cast<uint8_t>(end >> 8));
-			std::copy(program.begin(), program.end(), s.RAM + 0x0200);
+			std::ranges::copy(program, s.RAM + 0x0200);
 			s.cpu.pc = 0x0200;
 			s.render_enabled = true;
 			s.vic.raster_line = 100;
@@ -1266,7 +1328,7 @@ namespace
 	// notice it going wrong.
 	// ======================================================================
 
-	constexpr double test_pi = 3.14159265358979323846;
+	constexpr double test_pi = std::numbers::pi;
 
 	// Power at each bin of a Blackman-Harris windowed signal, by an in-place
 	// radix-2 FFT. The window's side lobes are 92 dB down, below anything the
@@ -2478,9 +2540,9 @@ int main(const int argc, char** argv)
 			return (screen()[y * 40 + x] & 0x80) != 0;
 		};
 
-		tests.check(row_text(1).find("SID PLAYER") != std::string::npos, "SID player draws its title");
-		tests.check(row_text(3).find("CYBERNOID") != std::string::npos, "SID player shows the tune name");
-		tests.check(row_text(4).find("JEROEN TEL") != std::string::npos, "SID player shows the author");
+		tests.check(row_text(1).contains("SID PLAYER"), "SID player draws its title");
+		tests.check(row_text(3).contains("CYBERNOID"), "SID player shows the tune name");
+		tests.check(row_text(4).contains("JEROEN TEL"), "SID player shows the author");
 		tests.check(player.songs == 2, "SID player reads the sub-tune count");
 		tests.check(reversed(11, 10) && !reversed(14, 10), "SID player highlights the playing track");
 
@@ -2643,6 +2705,110 @@ int main(const int argc, char** argv)
 		                snapshot.disassembly[snapshot.current].address == snapshot.pc,
 		            "disassembly window lands on the PC");
 		tests.check(state(booted_debug).cia1.icr_data == before, "debug snapshot leaves latched I/O untouched");
+
+		// Multi-space peek/poke, sprite snapshot, breakpoints, watchpoints, stepping, trace, profiler & snapshots.
+		{
+			machine m;
+			state(m).raw_ram = true;
+			const auto prog = assemble("  ORG $0810\n"
+			                           "start:\n"
+			                           "  LDA #$01\n"
+			                           "  STA $0050\n"
+			                           "  JSR helper\n"
+			                           "after_jsr:\n"
+			                           "  STA $0051\n"
+			                           "  LDA #$02\n"
+			                           "  STA $0050\n"
+			                           "  BRK\n"
+			                           "helper:\n"
+			                           "  CLC\n"
+			                           "  ADC #$09\n"
+			                           "  RTS\n");
+			m.load_ram(prog.origin, prog.bytes);
+			m.set_registers({prog.origin, 0, 0, 0, 0xFF, 0x24});
+
+			// Multi-space peek/poke (colour RAM + VIC sprite snapshot).
+			m.poke(memory_space::color, 0x0005, 0x07);
+			m.poke(memory_space::vic, 0x00, 0x40); // sprite 0 X lo
+			m.poke(memory_space::vic, 0x10, 0x01); // sprite 0 X MSB -> $140
+			m.poke(memory_space::vic, 0x01, 0x80); // sprite 0 Y
+			m.poke(memory_space::vic, 0x15, 0x01); // sprite 0 enabled
+			m.poke(memory_space::vic, 0x27, 0x0E); // sprite 0 color
+			const auto snap = m.capture_debug();
+			tests.check(m.peek(memory_space::color, 0x0005) == 0x07 && snap.sprites[0].enabled &&
+			                snap.sprites[0].x == 0x140 && snap.sprites[0].y == 0x80 && snap.sprites[0].color == 0x0E,
+			            "debug: multi-space colour poke/peek and 9-bit VIC sprite snapshot");
+
+			// Snapshot save before stepping.
+			const auto saved = m.save_snapshot();
+
+			// Breakpoint + trace + step_over + step_out + watchpoint + break_on_brk.
+			m.set_trace_enabled(true, 64);
+			const uint16_t after_jsr = [&]
+			{
+				for (const auto& s : prog.symbols)
+					if (s.name == "AFTER_JSR") return s.address;
+				return uint16_t(0);
+			}();
+			const uint16_t helper = [&]
+			{
+				for (const auto& s : prog.symbols)
+					if (s.name == "HELPER") return s.address;
+				return uint16_t(0);
+			}();
+			const int bp_id = m.add_breakpoint(helper);
+			const int wp_id = m.add_watchpoint(0x0050, 0x0050, watch_kind::change, uint8_t(0x02));
+			m.set_break_on_brk(true);
+
+			// Step 2 instructions (LDA #$01; STA $50), then step_over JSR helper -> should hit bp at helper first!
+			m.step_instruction();
+			m.step_instruction();
+			const auto ev_bp = m.step_over();
+			tests.check(ev_bp.reason == stop_reason::breakpoint && ev_bp.id == bp_id && ev_bp.pc == helper,
+			            "debug: breakpoint fires inside subroutine during step_over");
+
+			// Step out of helper -> returns to after_jsr with A == $0A.
+			const auto ev_out = m.step_out();
+			tests.check(ev_out.reason == stop_reason::step_done && m.registers().pc == after_jsr &&
+			                m.registers().a == 0x0A,
+			            "debug: step_out unwinds JSR cleanly to caller");
+
+			// Continue -> hits change watchpoint when $50 changes 1 -> 2.
+			const auto ev_wp = m.exec_debug(1000);
+			tests.check(ev_wp.reason == stop_reason::watchpoint && ev_wp.id == wp_id && ev_wp.address == 0x0050 &&
+			                ev_wp.old_value == 0x01 && ev_wp.new_value == 0x02,
+			            "debug: change watchpoint with value filter reports old and new values");
+
+			// Continue -> hits break_on_brk right before BRK ($00).
+			const auto ev_brk = m.exec_debug(1000);
+			tests.check(ev_brk.reason == stop_reason::brk && m.peek(ev_brk.pc) == 0x00 && !m.trace().empty(),
+			            "debug: break_on_brk stops before BRK and trace ring buffer records instructions");
+
+			// Snapshot restore resets RAM/PC while keeping active traps intact.
+			m.restore_snapshot(saved);
+			tests.check(m.registers().pc == prog.origin && m.peek(memory_space::ram, 0x0050) == 0x00 &&
+			                m.breakpoints().size() == 1,
+			            "debug: save_snapshot/restore_snapshot restores state without losing breakpoints");
+
+			// JAM trap + cycle profiler + run_to_raster.
+			m.clear_breakpoints();
+			m.clear_watchpoints();
+			m.set_break_on_brk(false);
+			m.poke(memory_space::ram, 0x0900, 0x02); // JAM
+			m.set_registers({0x0900, 0, 0, 0, 0xFF, 0x24});
+			const auto ev_jam = m.exec_debug(100);
+			tests.check(ev_jam.reason == stop_reason::jam && m.capture_debug().halted,
+			            "debug: JAM opcode sets halted and triggers jam trap");
+
+			machine m2;
+			m2.exec(3'000'000);
+			m2.start_profile();
+			const auto ev_r = m2.run_to_raster(120);
+			const auto prof = m2.stop_profile();
+			tests.check(ev_r.reason == stop_reason::raster && m2.capture_debug().raster == 120 &&
+			                prof.total_cycles > 0 && prof.total_instructions > 0,
+			            "debug: run_to_raster lands on target scanline and profiler records cycles");
+		}
 	}
 
 	disk_directory disk;
@@ -2711,7 +2877,7 @@ int main(const int argc, char** argv)
 			0x60,                                    // RTS
 		};
 		// clang-format on
-		std::copy(std::begin(routine), std::end(routine), state(drive).RAM + 0xC000);
+		std::ranges::copy(routine, state(drive).RAM + 0xC000);
 
 		type_line(drive, "SYS 49152");
 		drive.exec(command_cycle_limit);
@@ -2779,7 +2945,7 @@ int main(const int argc, char** argv)
 	{
 		const auto d64 = read_file(fixture_folder / "1942.d64");
 		const auto dir = read_disk_directory(d64).value();
-		const bool lists_del = std::any_of(dir.entries.begin(), dir.entries.end(), [](const auto& e)
+		const bool lists_del = std::ranges::any_of(dir.entries, [](const auto& e)
 		{ return e.type == 0x80 && std::string_view(e.type_name()) == "DEL"; });
 		tests.check(lists_del, "the directory lists DEL entries as a drive does");
 		const std::vector<uint8_t> first_name = {'1', '9', '4', '2', ' ', '+', '8', 'D',

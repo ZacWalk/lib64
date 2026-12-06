@@ -20,7 +20,7 @@ namespace lib64
 
 	// VIC-II raster line shown at the top of the visible frame buffer. Screen
 	// content starts at raster 51; we show 36 border lines above it.
-	constexpr int VIC_FIRST_VISIBLE_RASTER = 51 - 36; // 15
+	constexpr int VIC_FIRST_VISIBLE_RASTER = first_visible_raster;
 
 	// VIC-II register addresses.
 	constexpr uint16_t VIC_CTRL1 = 0xD011;  // ECM/BMM/DEN/RSEL/YSCROLL + raster bit 8

@@ -145,7 +145,7 @@ namespace lib64::host
 	{
 	public:
 		// False for a key that is not the C64's, so the application keeps it.
-		bool press(session& target, char32_t key, bool repeat);
+		bool press(session& target, platform::key key, bool repeat);
 		// Releases the keys no longer held. Called on every tick while the machine runs.
 		void sync(session& target);
 		void release_all(session& target);
@@ -153,7 +153,7 @@ namespace lib64::host
 	private:
 		struct held_key
 		{
-			char32_t key;
+			platform::key key = platform::key::none;
 			std::uint8_t joystick;
 			std::optional<lib64::key> c64;
 		};
@@ -165,5 +165,5 @@ namespace lib64::host
 	// The C64 key a host key stands for, held down where lib64::key_positions has it - with the C64's shift for a key
 	// it types shifted. None for a key it does not have. Escape is the host's, to leave the machine, so RUN/STOP is on
 	// Pause and F9.
-	std::optional<lib64::key> c64_key(char32_t key);
+	std::optional<lib64::key> c64_key(platform::key key);
 }

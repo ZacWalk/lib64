@@ -7,11 +7,13 @@
 // CPU, VIC-II, SID, cartridge, drive and tune player they work with. Internal:
 // lib64's sources and its test suite include it, a host never does.
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 
 #include "cartridge.h"
+#include "lib64/debug.h"
 #include "lib64/machine.h"
 #include "sid.h"
 #include "vic.h"
@@ -201,12 +203,72 @@ namespace lib64
 		uint8_t peak[3] = {}; // decaying peak-hold marker per voice
 	};
 
+	struct machine_state;
+
+	// Debugger, watchpoint, trace ring buffer and cycle profiler state owned by
+	// machine::impl (kept outside machine_state so save/restore snapshots never
+	// disturb active breakpoints or profiler configuration).
+	struct debug_controller
+	{
+		std::array<uint8_t, 8192> bp_bits{}; // 1 bit per 64 KiB address
+		uint64_t wp_read_pages[4] = {};      // 1 bit per 256-byte page
+		uint64_t wp_write_pages[4] = {};     // 1 bit per 256-byte page
+		bool has_breakpoints = false;
+		bool has_read_watch = false;
+		bool has_write_watch = false;
+		bool break_on_brk = false;
+		bool break_on_jam = true;
+		bool trace_enabled = false;
+		bool profiling = false;
+
+		int next_id = 1;
+		std::vector<breakpoint> breakpoints;
+		std::vector<watchpoint> watchpoints;
+
+		// Flight-recorder ring buffer of recently executed instructions.
+		std::vector<trace_entry> trace_ring;
+		size_t trace_head = 0;
+		size_t trace_count = 0;
+
+		// Cycle profiler accumulators.
+		profile_data profile;
+		int irq_depth = 0;
+		int64_t irq_start_cycles = 0;
+		bool span_running = false;
+		int64_t span_start_cycles = 0;
+
+		// Per-instruction transient state during debug-enabled execution.
+		int32_t imm_addr = -1;
+		uint16_t current_pc = 0;
+		bool wp_triggered = false;
+		debug_event pending_event{};
+
+		bool needs_debug_exec() const noexcept
+		{
+			return has_breakpoints || has_read_watch || has_write_watch || break_on_brk || trace_enabled || profiling;
+		}
+
+		bool has_traps() const noexcept
+		{
+			return has_breakpoints || has_read_watch || has_write_watch || break_on_brk || break_on_jam;
+		}
+
+		void rebuild_masks() noexcept;
+		void on_read(const machine_state* s, uint16_t addr, uint8_t value) noexcept;
+		void on_write(const machine_state* s, uint16_t addr, uint8_t old_val, uint8_t new_val) noexcept;
+		void record_trace(const machine_state* s, uint16_t pc) noexcept;
+	};
+
 	struct machine_state
 	{
 		static constexpr size_t RAM_SIZE = 1024 * 64;
 
 		// 6502 CPU registers
 		CPUSTATUS cpu;
+		bool cpu_halted = false; // set on illegal JAM opcode; cleared on reset / set_registers
+		// Non-owning pointer to machine::impl's debug_controller while debug hooks
+		// are active (nullptr on the normal fast path).
+		debug_controller* debugger = nullptr;
 
 		// helper variables
 		int64_t instruction_count = 0; // keep track of total instructions executed
@@ -312,6 +374,7 @@ namespace lib64
 		}
 
 		// Memory bus (implements C64 banking + I/O dispatch); defined in machine.cpp.
+		uint8_t ram_read_fetch(uint16_t address);
 		uint8_t ram_read(uint16_t address);
 		void ram_write(uint16_t address, uint8_t value);
 

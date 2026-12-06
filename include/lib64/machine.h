@@ -46,6 +46,15 @@ namespace lib64
 		struct machine_access;
 	}
 
+	// Opaque copy of the emulated machine's hardware state (RAM, colour RAM, CPU,
+	// VIC-II, CIAs, SID, cartridge, disk and queues), independent of debugger traps.
+	struct machine_snapshot
+	{
+		struct impl;
+		std::shared_ptr<const impl> data;
+		explicit operator bool() const noexcept { return data != nullptr; }
+	};
+
 	class machine
 	{
 	public:
@@ -95,9 +104,66 @@ namespace lib64
 		// without the side effects a read has: an I/O register gives the RAM
 		// beneath it.
 		std::uint8_t peek(std::uint16_t address) const noexcept;
+		// Side-effect-free peek of a specific address space (CPU bus, raw physical RAM,
+		// colour RAM, VIC-II, CIA1, CIA2 or SID shadow registers).
+		std::uint8_t peek(memory_space space, std::uint16_t address) const noexcept;
+		// Writes a byte to the given address space (ram bypasses I/O banking; cpu writes
+		// through the active bus; color/vic/cia1/cia2/sid write directly to that chip).
+		void poke(memory_space space, std::uint16_t address, std::uint8_t value);
+		// Copies bytes directly into physical 64 KiB RAM (wrapping cleanly if needed,
+		// updating banking if $00/$01 is touched). Useful for loading assembled segments.
+		void load_ram(std::uint16_t address, std::span<const std::uint8_t> data);
+		// Reads or updates the 6510 CPU registers (set_registers also clears a JAM halt).
+		cpu_registers registers() const noexcept;
+		void set_registers(const cpu_registers& regs) noexcept;
 		// The CPU, banking, VIC-II, CIA and SID state and a disassembly window around
 		// the program counter (debug.h). Perturbs nothing.
 		debug_snapshot capture_debug() const;
+
+		// --- Debugging, traps, tracing, profiling and snapshots -----------------
+		int add_breakpoint(std::uint16_t address, bool temporary = false, int ignore_count = 0);
+		bool remove_breakpoint(int id);
+		void clear_breakpoints();
+		std::vector<breakpoint> breakpoints() const;
+
+		int add_watchpoint(std::uint16_t start, std::uint16_t end, std::uint8_t kind,
+		                   std::optional<std::uint8_t> match_value = std::nullopt);
+		bool remove_watchpoint(int id);
+		void clear_watchpoints();
+		std::vector<watchpoint> watchpoints() const;
+
+		void set_break_on_brk(bool enabled);
+		bool break_on_brk() const noexcept;
+		void set_break_on_jam(bool enabled);
+		bool break_on_jam() const noexcept;
+		bool has_debug_traps() const noexcept;
+
+		// Flight-recorder ring buffer of recently executed instructions.
+		void set_trace_enabled(bool enabled, std::size_t capacity = 256);
+		bool trace_enabled() const noexcept;
+		std::vector<trace_entry> trace() const;
+		void clear_trace();
+
+		// Debug-aware execution: honours breakpoints, watchpoints, BRK and JAM traps
+		// (and records trace / profiler data when enabled).
+		debug_event step_instruction();
+		debug_event step_over(std::int32_t max_cycles = pal_cycles_per_frame * 10);
+		debug_event step_out(std::int32_t max_cycles = pal_cycles_per_frame * 10);
+		debug_event exec_debug(std::int32_t cycles, bool skip_first_bp = true);
+		debug_event exec_frame_debug(bool skip_first_bp = true);
+		debug_event run_to_raster(std::uint16_t line, std::int32_t max_cycles = pal_cycles_per_frame * 2);
+
+		// Per-PC and optional span cycle profiler (span_start -> span_end, or loop
+		// period when span_start == span_end).
+		void start_profile(std::optional<std::uint16_t> span_start = std::nullopt,
+		                   std::optional<std::uint16_t> span_end = std::nullopt);
+		profile_data stop_profile();
+		bool profiling() const noexcept;
+
+		// Captures and restores the full emulated hardware state. Restoring keeps
+		// active debugger traps, trace settings and profiler configuration intact.
+		machine_snapshot save_snapshot() const;
+		void restore_snapshot(const machine_snapshot& snapshot);
 
 		// --- Keys and joysticks -----------------------------------------------
 		// Keys are positions in the C64's keyboard matrix: row 0-7 its CIA's port A

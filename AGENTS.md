@@ -1,6 +1,6 @@
 # lib64 Repository Guidance
 
-A C++20 Commodore 64 emulator: a platform-independent static library (API
+A C++23 Commodore 64 emulator: a platform-independent static library (API
 `include/lib64/`, emulator `src/`), a host library over libdesktop shared by
 desktop hosts (`host/`), a Windows and Linux app (`app/`) and command-line test
 suites (`test/`). Docs: [README.md](README.md) (overview, embedding),
@@ -43,7 +43,7 @@ the design before changing `src/`.
 
 ## Coding Guidelines
 
-- C++20, existing naming (`snake_case` types and functions).
+- C++23, existing naming (`snake_case` types and functions).
 - Layout is `.clang-format` (tabs, Allman braces, 120 columns). `.\dd.ps1 fmt`
   needs clang-format on the PATH (Visual Studio ships one in
   `VC\Tools\Llvm\x64\bin`) and formats only `include`, `src` and `tests` at the
@@ -58,18 +58,16 @@ the design before changing `src/`.
   improves the library API or removes real duplication.
 - Never hand-edit `src/rom-*.cpp` (ROM images as byte arrays) or build output in
   `bin/` or `build/`.
-- Never edit the vendored [dd](https://github.com/ZacWalk/dd) (`dd.ps1`,
-  `.dd/`; hashes in [docs/dd-upstream.json](docs/dd-upstream.json)); project
-  settings go in `dd.psd1`. dd documents its
-  [commands](https://github.com/ZacWalk/dd/blob/main/docs/cli.md#commands) and
-  [CLI and MCP modes](https://github.com/ZacWalk/dd/blob/main/docs/mcp.md#two-modes).
+- `dd.ps1` (Windows) and `./dd` (Linux/macOS) are thin local wrappers over
+  `CMakePresets.json`; dependencies are pinned in `cmake/dd-dependencies.json`
+  and fetched by `cmake/dependencies.cmake`.
 - Never set `CMAKE_MSVC_RUNTIME_LIBRARY`: the C runtime is the consumer's. A
   standalone build gets CMake's default DLL runtime; a host such as Diffractor
   builds the library with its own.
 
 ## Validation
 
-- `.\dd.ps1 test --label lib64` builds both configurations and runs the suites.
+- `.\dd.ps1 test -L lib64` builds both configurations and runs the suites.
   A green build alone proves nothing: check for `FAIL` lines.
 - The library and suite ship wherever Diffractor does: a change to `src/`,
   `test/`, the build or a public header must also build warning-free and pass
@@ -79,9 +77,9 @@ the design before changing `src/`.
 - CI ([.github/workflows/build.yml](.github/workflows/build.yml)) builds and
   tests Debug and Release on Windows x64 and Linux x64 and ARM64, and Release on
   Windows x86, on every push and pull request.
-- Verify `app/` changes with `.\dd.ps1 test --label headless` (adding the app's
+- Verify `app/` changes with `.\dd.ps1 test -L headless` (adding the app's
   offscreen `-test` run with console check counts, and its agent-session smoke
-  test), and on Linux with `ctest --preset linux-debug` or `pwsh ./dd.ps1 test`,
+  test), and on Linux/macOS with `./dd test`,
   which run the same on SDL's offscreen video driver. Launching the app is an
   explicit interactive check, never unattended verification.
 
