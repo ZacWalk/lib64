@@ -1,107 +1,127 @@
-#pragma once
+#ifndef C64_SRC_CARTRIDGE_H
+#define C64_SRC_CARTRIDGE_H
 
-// lib64 by Zac Walker
-//
-// C64 cartridge (.CRT) model: hardware types and bank-switching state.
+/* lib64 by Zac Walker
+ *
+ * C64 cartridge (.CRT) model: hardware types and bank-switching state. A cartridge's chip bytes lie in its CRT image,
+ * which the machine holds as its C64_MEDIUM_CART; the chips refer to them by refs within the image, so the cartridge is
+ * plain data.
+ */
 
-#include <cstddef>
-#include <cstdint>
-#include <span>
-#include <string>
-#include <vector>
+#include "c64_base.h"
 
-#include "lib64/result.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
-namespace lib64
+#ifdef __cplusplus
+extern "C"
 {
-	// C64 cartridge hardware types (subset with bank-switching support), matching
-	// the .CRT format's 16-bit hardware type field.
-	namespace cart_type
-	{
-		constexpr int NORMAL = 0;
-		constexpr int ACTION_REPLAY = 1;
-		constexpr int FINAL_CARTRIDGE_III = 3;
-		constexpr int SIMONS_BASIC = 4;
-		constexpr int OCEAN_TYPE_1 = 5;
-		constexpr int FUN_PLAY = 7;
-		constexpr int SUPER_GAMES = 8;
-		constexpr int ATOMIC_POWER = 9;
-		constexpr int EPYX_FASTLOAD = 10;
-		constexpr int WESTERMANN = 11;
-		constexpr int FINAL_CARTRIDGE_I = 13;
-		constexpr int C64_GAME_SYSTEM = 15;
-		constexpr int WARPSPEED = 16;
-		constexpr int DINAMIC = 17;
-		constexpr int ZAXXON = 18;
-		constexpr int MAGIC_DESK = 19;
-		constexpr int COMAL_80 = 21;
-		constexpr int ROSS = 23;
-		constexpr int EASYFLASH = 32;
-		constexpr int RGCD = 57;
-	}
+#endif
 
-	// A single ROM/RAM chip bank parsed from a CHIP packet in a .CRT file.
-	struct chip_bank
-	{
-		uint16_t bank_number = 0;
-		uint16_t load_address = 0x8000;
-		int size = 0;
-		std::vector<uint8_t> data;
-	};
+typedef struct c64_machine_state c64_machine_state;
 
-	// C64 cartridge: parses a .CRT image, exposes the currently banked-in ROML/ROMH
-	// contents and implements per-type bank switching through the $DE00-$DFFF I/O
-	// window.
-	class cartridge
-	{
-	public:
-		bool enabled = false;
-		int exrom = 1; // /EXROM line, active low (0 = asserted)
-		int game = 1;  // /GAME line, active low (0 = asserted)
+/* C64 cartridge hardware types (the subset with bank-switching support), as the .CRT format's 16-bit hardware type
+   numbers them. */
+enum
+{
+	C64_CART_NORMAL = 0,
+	C64_CART_ACTION_REPLAY = 1,
+	C64_CART_FINAL_CARTRIDGE_III = 3,
+	C64_CART_SIMONS_BASIC = 4,
+	C64_CART_OCEAN_TYPE_1 = 5,
+	C64_CART_FUN_PLAY = 7,
+	C64_CART_SUPER_GAMES = 8,
+	C64_CART_ATOMIC_POWER = 9,
+	C64_CART_EPYX_FASTLOAD = 10,
+	C64_CART_WESTERMANN = 11,
+	C64_CART_FINAL_CARTRIDGE_I = 13,
+	C64_CART_C64_GAME_SYSTEM = 15,
+	C64_CART_WARPSPEED = 16,
+	C64_CART_DINAMIC = 17,
+	C64_CART_ZAXXON = 18,
+	C64_CART_MAGIC_DESK = 19,
+	C64_CART_COMAL_80 = 21,
+	C64_CART_ROSS = 23,
+	C64_CART_EASYFLASH = 32,
+	C64_CART_RGCD = 57
+};
 
-		// Parse a .CRT image: unrecognised without its signature, truncated when cut
-		// short of its header or holding no CHIP packet, malformed when its header's
-		// length is out of range. A failure leaves the cartridge as it was.
-		result<> load(std::span<const uint8_t> image);
-		void reset();
-		void eject();
+enum
+{
+	/* The most CHIP packets a cartridge keeps: a packet past this ends the parse. */
+	C64_CART_MAX_CHIPS = 512
+};
 
-		// ROML ($8000-$9FFF) / ROMH ($A000-$BFFF or $E000-$FFFF) fetch. Returns true
-		// and sets out when the cartridge serves the address. A chip smaller than
-		// its window repeats through it.
-		bool read(uint16_t addr, uint8_t& out) const;
-		// A CPU read of ROML, which on some hardware also switches banks.
-		void touch_roml(uint16_t addr);
+/* A single ROM/RAM chip bank parsed from a CHIP packet in a .CRT file. data is within the CRT image: the chip's bytes are
+   data.len bytes from data.off in it. */
+typedef struct c64_cart_chip
+{
+	uint16_t bank_number;
+	uint16_t load_address;
+	uint32_t size;
+	dd_ref data;
+} c64_cart_chip;
 
-		// What the VIC-II fetches at $3000-$3FFF of its bank in Ultimax mode: the
-		// top 4K of ROMH. False outside Ultimax mode, where the VIC sees RAM.
-		bool vic_read(uint16_t vic_address, uint8_t& out) const;
+/* The cartridge: the parsed banks, the banks now mapped, the lines the cartridge drives and the EasyFlash state. */
+typedef struct c64_cartridge
+{
+	bool enabled;
+	uint8_t pad0[3];
+	int32_t exrom; /* /EXROM line, active low (0 = asserted) */
+	int32_t game;  /* /GAME line, active low (0 = asserted) */
+	int32_t hw_type;
+	int32_t header_exrom;
+	int32_t header_game;
+	uint32_t chip_count;
+	c64_cart_chip chips[C64_CART_MAX_CHIPS];
+	int32_t current_bank;
+	int32_t roml_index;
+	int32_t romh_index;
+	uint8_t easyflash_ram[256];
+	uint8_t easyflash_control;
+	uint8_t name_len;
+	uint8_t name[32]; /* the name in the header, up to its NUL */
+} c64_cartridge;
 
-		// I/O window ($DE00-$DFFF) accesses. Some cartridges bank-switch on read.
-		bool read_io(uint16_t addr, uint8_t& out);
-		void write_io(uint16_t addr, uint8_t value);
+/* Empties a cartridge: no chips, no banks mapped, both lines released. */
+void c64_cart_clear(c64_cartridge* c);
 
-		bool has_roml() const { return roml_index >= 0; }
-		bool has_romh() const { return romh_index >= 0; }
-		int hardware_type() const { return hw_type; }
-		const std::string& name() const { return cart_name; }
-
-	private:
-		std::string cart_name;
-		int hw_type = cart_type::NORMAL;
-		int header_exrom = 1;
-		int header_game = 1;
-		std::vector<chip_bank> banks;
-		int current_bank = 0;
-		int roml_index = -1;
-		int romh_index = -1;
-		std::vector<uint8_t> easyflash_ram;
-		uint8_t easyflash_control = 0;
-
-		result<> parse(std::span<const uint8_t> image);
-		void update_bank_mapping();
-		void get_mem_config(int& roml_addr, int& romh_addr) const;
-		// A byte of the ROMH chip mapped now, at an offset into its 8K window.
-		bool romh_byte(int offset, uint8_t& out) const;
-	};
+static inline bool c64_cart_has_roml(const c64_cartridge* c)
+{
+	return c->roml_index >= 0;
 }
+
+static inline bool c64_cart_has_romh(const c64_cartridge* c)
+{
+	return c->romh_index >= 0;
+}
+
+/* Parses a .CRT image into the state's cartridge and holds the image as the machine's C64_MEDIUM_CART. DD_UNSUPPORTED
+   without the signature, DD_TRUNCATED when cut short of its header or holding no CHIP packet, DD_MALFORMED when the
+   header's length is out of range. The whole image is checked before anything changes, so a failure leaves the cartridge
+   as it was. */
+dd_status c64_cart_load(c64_machine_state* s, dd_view_u8 image);
+/* Puts the loaded cartridge back to its start: bank 0, the header's lines, EasyFlash RAM cleared. */
+void c64_cart_reset(c64_machine_state* s);
+/* Takes the cartridge out: no banks, no image, both lines released. */
+void c64_cart_eject(c64_machine_state* s);
+/* Whether a cartridge's state refers only inside an image of image_len bytes, as a restored snapshot must. */
+bool c64_cart_fits(const c64_cartridge* c, uint64_t image_len);
+
+/* ROML ($8000-$9FFF) / ROMH ($A000-$BFFF or $E000-$FFFF) fetch. True and out set when the cartridge serves the address. A
+   chip smaller than its window repeats through it. */
+bool c64_cart_read(const c64_machine_state* s, uint16_t addr, uint8_t* out);
+/* A CPU read of ROML, which on some hardware also switches banks. */
+void c64_cart_touch_roml(c64_machine_state* s, uint16_t addr);
+/* What the VIC-II fetches at $3000-$3FFF of its bank in Ultimax mode: the top 4K of ROMH. False outside Ultimax mode. */
+bool c64_cart_vic_read(const c64_machine_state* s, uint16_t vic_address, uint8_t* out);
+/* I/O window ($DE00-$DFFF) accesses. Some cartridges bank-switch on read. */
+bool c64_cart_read_io(c64_machine_state* s, uint16_t addr, uint8_t* out);
+void c64_cart_write_io(c64_machine_state* s, uint16_t addr, uint8_t value);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

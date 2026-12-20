@@ -1,590 +1,423 @@
 # lib64 design
 
-How the emulator is put together, why, and what each part leaves out. The
-[README](../README.md) shows how to embed it; [building.md](building.md) how to
-build and test it.
+lib64 is a PAL Commodore 64 for a host to embed: `lib64::lib64`, a C17 library that runs the machine a frame at a time
+on bytes the host lends it; three libraries beside it; and app8bit, an emulator and debugger on libdesktop's views.
+[machine.h](../include/lib64/machine.h) is the contract. The libraries keep dd's rules for
+[memory](../../dd/docs/memory.md#the-rules), [threads](../../dd/docs/threads.md#the-rules) and
+[C](../../dd/docs/c.md#the-language); app8bit keeps
+[the applications' design](../../dd/docs/apps.md#the-design-in-brief).
 
-## What it emulates
+## The parts
 
-| Chip | Coverage |
-|------|----------|
-| 6510 CPU | Every opcode, the undocumented ones included; every addressing mode, with the indirect-`JMP` page-wrap bug; BCD arithmetic; `BRK`/`RTI`/`IRQ`/`NMI`; per-instruction cycle counts with page-crossing penalties |
-| Memory | Full banking through the processor port at `$00`/`$01`; the BASIC, KERNAL and character ROMs; the I/O registers kept apart from the RAM beneath |
-| VIC-II | A 384×272 raster: standard, multicolor and extended-colour text, standard and multicolor bitmap, 38-column and 24-row borders, 8 sprites with expansion, priority and collisions, raster interrupts, bad lines and sprite DMA shaping the display and taking the CPU's cycles; VICE's 16-colour palette |
-| SID | 6581/8580: three voices with ADSR envelopes, each chip's own filter, band-limited output at the host's sample rate; `.sid` (PSID/RSID) tunes, PAL or NTSC, in an on-screen player |
-| CIA ×2 | Timers, interrupts, time-of-day clocks and their alarms, the full keyboard matrix, two joysticks |
-| Cartridge | `.crt` images in 8K, 16K and Ultimax modes, with bank switching for the common hardware types, EasyFlash among them |
-| Disk | `.d64`/`.d71`/`.d81` as device 8: the KERNAL's LOAD is served from the image, so a program can load files as it runs, and `LOAD"$",8` lists the directory |
+| Part | Where | What it does |
+| --- | --- | --- |
+| `lib64::lib64` | `include/lib64/`, `src/` | The machine (`machine.h`, `debug.h`): the 6510, the VIC-II, two CIAs, the SID, the cartridge port, the LOAD trap and the debugger. Beside it, functions of bytes alone: media and their listings (`media.h`, `listing.h`), a two-pass 6502 assembler (`assembler.h`), the BASIC V2 tokenizer (`basic.h`), tunes and their lengths (`sid.h`, `sid_analysis.h`), the keyboard (`keyboard.h`), the picture and its colours (`video.h`) |
+| `lib64::roms` | `include/lib64/roms.h`, `src/roms.c`, `src/rom-*.c` | `c64_roms_builtin`: the Commodore 64's KERNAL, BASIC V2 and character ROMs, as static bytes, which a host links when it brings no ROMs of its own. The images belong to their copyright holders and are not covered by lib64's licence |
+| `lib64::sid` | `include/lib64/sid_render.h`, `src/sid_render.c` | A tune as a seekable stream of mono samples, with each frame's chip state and the length a player hears; on the public API alone |
+| `lib64::host` | `host/` | A session (`session.h`): a machine on a thread of its own, paced by a sound device or the clock, publishing whole pictures; on libdesktop's platform |
+| app8bit | `app/` | The emulator and debugger ([app.md](app.md)) and its agent tools ([mcp.md](mcp.md)). It runs its machine itself, not through lib64::host, and boots [the open ROMs](open-roms.md) from files |
+| The example | `examples/embed/main.c` | An embedding in one file, with its own ROMs and allocator, run as the `lib64-example` test |
+| The tests | `tests/` | The suites, and what each covers: [building.md](building.md#tests) |
 
-It also starts a disk's or a `.t64` tape's file, a `.prg` or a `.p00` as a user
-would (`autostart_disk` types `LOAD"name",8,1` and `RUN` once BASIC is ready),
-and lists a disk, tape, cartridge or program as the C64 lists a directory.
+Diffractor links all four libraries; ImageWalker 3.0 links lib64, sid and host, and host's public link brings roms
+([workspace.md](../../dd/docs/workspace.md#what-depends-on-what)). What they rely on:
 
-Not emulated: the IEC serial bus, so a program with its own fastloader gets no
-disk; SAVE, and reading a disk file through `OPEN`; and cycle-exact timing
-within an instruction, which some demos need. Each section below lists what its
-part leaves out.
+- **The headers compile alone, as C and as C++** ([c.md](../../dd/docs/c.md#public-headers)); the `lib64-headers` test
+  checks it.
+- **lib64, roms and sid make no system call, do no file I/O and start no thread.** A host reads a file and lends its
+  bytes; lib64::sid reads a tune through a `dd_file_reader` its caller opens.
+- **A failed call changes nothing**, and answers a `dd_status` ([dd-h.md](../../dd/docs/dd-h.md#the-statuses)).
+- **Damaged media are safe**: every read stays inside the bytes it is given, and every header is untrusted.
+- **A snapshot is the state's own bytes**, versioned; it is no interchange format.
 
-## Shape
+## Data
 
-| Path | Role |
-|---|---|
-| `include/lib64/` | The public API, in `namespace lib64` |
-| `src/` | The emulator: the `lib64` static library, built with MSVC or GCC. Platform independent: no Windows headers, file system or threads |
-| `host/` | The [host library](#host-library), `lib64::host`, which desktop hosts share over libdesktop |
-| `app/` | A Windows, Linux and macOS host on libdesktop. Owns media and source files, host-to-C64 key mapping, Play/Simple/Advanced debugger views, menus, settings, MCP tools, and the emulation thread and audio clock |
-| `test/` | A console harness that drives the library headlessly, and its fixtures |
+### The machine
 
-`host/` and `app/` use the public headers alone, a hard boundary around the
-library. The library takes and returns bytes: the host reads files and presents
-the frame and PCM buffers the library fills. Nothing in `src/` knows what a file
-or a window is.
+A machine is one block ([memory.md](../../dd/docs/memory.md#instances-one-block)). `c64_machine_size` answers the block
+a config needs, or 0 for ROMs of the wrong size or a trace ring past `C64_TRACE_MAX_CAPACITY`. `c64_machine_init` lays
+a machine out in the caller's block, aligned to `C64_MACHINE_ALIGN`; `c64_machine_create` and `c64_machine_destroy` are
+one allocation and one free. A new machine has just been switched on: its KERNAL is about to boot, nothing is mounted,
+and it makes no sound and draws no picture.
 
-### The public boundary
+`layout_for` places the block's regions:
 
-`lib64::machine` is the embeddable façade over `machine_state`
-(`src/machine_state.h`), the whole machine as plain data, held behind an opaque
-`machine::impl` that also keeps the host's queued keys. CMake exports only
-`include/`, so a host cannot name a chip or the state: it gets copies -
-`capture_sid()`'s `sid_snapshot`, `capture_debug()`'s `debug_snapshot`,
-`peek()`, `cycles()`, `key_held()`, `joystick()` - and cannot perturb the
-machine. The test suite reaches the state through `detail::machine_access`,
-which only `src/` defines. Every source is in `namespace lib64` but the ROM
-images, which keep their dumped names.
+| Region | Holds | In a snapshot |
+| --- | --- | --- |
+| `struct c64_machine`, before the state | a magic number, the KERNAL's LOAD and editor addresses, the config and its ROMs, the media views, the picture, the key queue (`C64_KEY_QUEUE_CAPACITY`) | no |
+| `c64_machine_state` up to `dbg` | the CPU, RAM, colour RAM and the banking, the interrupt lines, both CIAs, the VIC-II, the SID and its timed writes, the cartridge, the media's prints, the program and text waiting to start, the tune player, the joysticks and the key matrix | yes |
+| `dbg`, the state's last member | the debugger: breakpoints, watchpoints, traps, and the refs of the trace and the profile | no |
+| the scratch | `C64_SCRATCH_BYTES` (128 KiB) | no |
+| the trace ring | the config's `trace_capacity` entries | no |
+| the profile | with `config.profiler`: cycles and hits for each of the 65,536 addresses | no |
 
-The API keeps one shape:
+The state holds no pointer: the regions after it are named by `dd_ref` offsets, the lent bytes are reached through the
+header, and a cartridge's chips are offsets into its CRT, so a snapshot is a copy of the state's bytes
+([memory.md](../../dd/docs/memory.md#references)). Keep new state pointer-free, and put what a snapshot must not carry
+in the header or in `dbg`.
 
-- Bytes go in as `std::span<const std::uint8_t>`, copied where they are kept.
-- A call that can fail answers a `lib64::result<T>` (`result<>` if it only
-  acts): true on success, else holding an `error` - `empty`, `unrecognised`,
-  `truncated`, `malformed`, `not_found`, `out_of_range`, `no_media` or
-  `too_small` - that `describe()` puts into words. Nothing throws but
-  allocation.
-- The frame's size and format, the audio's and the clocks are constants in the
-  headers.
-- A machine is used from one thread at a time; separate machines share nothing
-  that changes (the SID's tables are built once, under a function-local static).
-- `lib64/version.h` is generated from the version in `CMakeLists.txt`'s
-  `project()`.
+The scratch serves the LOAD trap and `c64_machine_autostart_disk`, each as an arena from its start. A reset leaves it
+alone: `c64_machine_autostart_disk` builds the text it types there, then resets the machine.
 
-## Execution model
+### Lent bytes
 
-`cpu_exec(machine_state*, cycles)` drives everything. Each pass of its loop is
-one instruction, and the chips advance by exactly the cycles it took:
+The machine reads its ROMs and its media in place, and draws into its picture there
+([memory.md](../../dd/docs/memory.md#references)); the caller keeps each alive, and the ROMs and media unchanged, until
+the machine lets it go:
 
-```
-while (budget remains)
-    service NMI / IRQ           (7 cycles, at the instruction boundary)
-    KERNAL LOAD trap            (see "Disk" below)
-    fetch opcode, execute
-    clock_ticks += ticktable[opcode]  (+1 if a page cross earns a penalty)
-    step_hardware(cycles just spent) -> tick CIA1, CIA2, VIC
-```
+| Lent | Held until |
+| --- | --- |
+| the ROMs | the machine is destroyed |
+| the picture | another picture, an empty one, or the machine is destroyed |
+| a disk or a CRT | it is ejected or replaced; both stay through a reset, as in a real machine |
+| a tune | a reset or another tune |
+| a program to start, or a tape's | it is placed in RAM, or a reset |
 
-There is no scheduler and no event queue. A chip sees time only at instruction
-granularity - but for the CPU's writes to the VIC, which it applies in the cycle
-the instruction makes them ([VIC-II](#vic-ii)) - and the whole machine is one
-function call with no allocation, which keeps it embeddable.
+`c64_machine_load_prg` copies the program at once. Each line is drawn into the picture as the raster passes it; with no
+picture nothing is drawn, and a sprite neither fetches nor collides, so a machine that only plays a tune or runs text
+runs faster. lib64::sid lends none.
 
-`clock_ticks` is the single clock: audio, raster position and CIA timers are all
-measured against it, so they cannot drift apart.
+`c64_media_hold` records each held medium's print: its length and a 64-bit FNV-1a hash. A restore needs the same media,
+and answers `DD_CHANGED` otherwise, because a cartridge's chips are offsets into its CRT and the player restarts a
+sub-tune from the tune's bytes.
 
-A PAL frame is 63 cycles × 312 raster lines = 19656 cycles
-(`pal_cycles_per_frame`). Hosts call `exec_frame()` once per frame. It runs to
-the end of the frame the raster is in, as RASTER comes round to line 0 above the
-picture, so the frame buffer holds one whole frame. A run overshoots by the rest
-of the instruction it ends in, and `exec_frame` takes those cycles off the next
-frame: fixed runs of `pal_cycles_per_frame` would end later each frame, until
-the seam between frames crept down the picture and tore whatever moved.
+### Results
 
-## Memory bus and banking
+- **Packed blocks** ([memory.md](../../dd/docs/memory.md#packed-blocks)): a disk's or a tape's directory,
+  `c64_list_media`'s listing and `c64_assemble`'s output.
+- **Size, then fill** ([memory.md](../../dd/docs/memory.md#making-sizes-knowable)): a snapshot, a frame's sound, a file
+  from a disk or a tape, a tokenized program, a PRG, the profile's counts, and the lists of breakpoints, watchpoints and
+  trace entries. `DD_TOO_SMALL` writes nothing.
+- **Scratch arenas** ([memory.md](../../dd/docs/memory.md#arenas-scratch)): `c64_list_media`, `c64_assemble`,
+  `c64_tokenize_basic_size`, `c64_tokenize_basic` and `c64_sid_scan_length` work in the caller's. A length scan needs
+  about 10 MB at its longest, so a growable arena suits it.
 
-`ram_read`/`ram_write` are the only way into memory, each a table lookup on the
-address's high byte:
+### Input
 
-- `read_map[256]`: `0` RAM, `1` BASIC, `2` KERNAL, `3` character ROM, `4` I/O,
-  `5` cartridge ROML, `6` cartridge ROMH.
-- `write_map[256]`: `0` RAM, `1` I/O. Writes always reach the RAM under a ROM,
-  so only the `$D0-$DF` pages are ever `1`.
+- `c64_machine_set_key` acts at once: a press and a release between two runs are never seen.
+- `c64_machine_queue_key` keeps them. Each run first applies the changes queued for it, at most one for each key, so
+  every press and release lasts a whole run, and with a frame a run no tap is lost. Past `C64_KEY_QUEUE_CAPACITY`, more
+  than any typist or paste queues between two frames, the queue is applied at once, for a host that has stopped running
+  the machine.
+- `c64_machine_flush_keys` applies the queue at once, as a paused host does; `c64_machine_clear_keys` lets every key
+  go, as losing the keyboard to another window should. A restore drops the queue.
+- `c64_machine_press_restore` is a pulse on the NMI line, queued as a key is, unless CIA2 holds the line low.
 
-`update_memory_map()` rebuilds both from the processor port at `$00`/`$01`
-(LORAM/HIRAM/CHAREN, honouring the data direction register) and the cartridge's
-`/EXROM` and `/GAME` lines. It runs on every write to `$00`/`$01` and every
-`$DE00-$DFFF` access, so it early-outs on a cached `memory_map_key`.
-Consequences:
+### The other instances
 
-- Cartridge ROM is visible only while the processor port *asks* for ROM, so a
-  cartridge can write `$34` to `$01` to reach the RAM underneath itself.
-- Ultimax (`/GAME` asserted, `/EXROM` not) is its own case: the cartridge owns
-  the map, there is no BASIC, KERNAL or character ROM, and I/O is visible
-  regardless of CHAREN.
-- The I/O chips keep their registers apart from `RAM[]` - the VIC's 64 in
-  `vic.regs`, colour RAM in `color_ram`, each CIA's 16 in `regs` - so with I/O
-  banked out a write to `$D000-$DFFF` reaches the RAM beneath, where programs
-  keep sprites and bitmaps, and banking I/O back in finds the chips unchanged.
-  Colour RAM's high nybble reads as `0`, not open bus. With no cartridge,
-  `$DE00-$DFFF` reads `$FF` and ignores writes.
+- **A render** (lib64::sid) is one block, aligned to 8. What it grows comes from its config's allocator: its machine,
+  the tune's bytes (`DD_TOO_LARGE` past `C64_SID_FILE_MAX`), and sample and frame pages in a `dd_arena` that keep all
+  it has rendered, so seeking back is a copy. `c64_sid_render_close` gives them back once every user has finished, and
+  takes no lock. `c64_sid_render_load` keeps its first result and answers it again.
+- **The length cache** (`c64_sid_length_cache`) is plain data the caller places: `C64_SID_LENGTH_CACHE` lengths keyed by
+  the tune's FNV-1a hash, its size and the song, the newest replacing the oldest.
+- **A session** (lib64::host) is one block: the machine, the picture being drawn and the one published, and the input
+  waiting for the next frame. The file's bytes, under `C64_SESSION_FILE_LIMIT`, and the sound device's output come from
+  the config's allocator on the session's thread, so it must be safe on any thread. The config's strings are copied;
+  its ROMs are held for the session's life.
+- **app8bit** keeps the bytes its machine holds in `held`, a slot for each role (`role_of`): a disk, a cartridge, a
+  tune, and the program slot for a tape, a program or anything else. A slot's old bytes are freed once the machine takes
+  the new; a file the machine refuses has its own bytes freed, and the machine runs on.
 
-## CPU
+## Threads
 
-`src/cpu.cpp` is a switch-per-opcode interpreter over `machine_state::cpu`.
+| Part | What runs where |
+| --- | --- |
+| lib64::lib64 | the caller's thread, one at a time for each machine. Machines share nothing that changes; ROMs and media lent to several are only read |
+| lib64::sid | the callers' threads: a player, a monitor and a length scan share a render through locks the caller provides |
+| lib64::host | the host's thread makes, starts and ends a session; the session's thread, "emulator", alone touches its machine; input, the state, the pictures and stopping are for any thread |
+| app8bit | the window's thread, and "lib64-emulator", a dedicated thread that runs the machine in real time |
 
-- Every opcode and addressing mode, with correct zero-page and pointer wrapping
-  and the indirect-`JMP` page-boundary bug. The undocumented opcodes, which
-  crunchers, loaders and games use, run as a 6510 runs them: the stable ones
-  (`SLO`, `RLA`, `SRE`, `RRA`, `SAX`, `LAX`, `DCP`, `ISC`, `ANC`, `ALR`, `ARR`,
-  `SBX`, `LAS` and the NOPs) exactly, and the unstable ones (`ANE`, `LXA`,
-  `SHA`, `SHX`, `SHY`, `TAS`) with the `$EE` constant and the address behaviour
-  most C64s show.
-- Cycle counts come from `ticktable[256]`; `penalty_op()` gives the
-  page-crossing penalty only to the indexed reads that earn it.
-- Read-modify-write instructions make the dummy write, which is what makes
-  `INC $D019` and `DEC $DC0D` acknowledge an interrupt.
-- Instruction lengths come from `opcodes[256].length` in `opcodes.cpp`, the
-  single source of truth the disassembler and the assembler share; `0` marks a
-  JAM.
-- NMI is edge-triggered and always taken; IRQ is level-triggered and gated on
-  the interrupt-disable flag. `machine::irq()` raises the expansion port's IRQ
-  line, a third source beside the CIA and VIC, released once taken.
+### lib64::sid's locks
 
-Not emulated:
+`c64_sid_lock` is a reader-writer lock the caller provides, with both functions or neither; `c64_sid_render_size`
+refuses one alone. A render holds `rendering` exclusive while it reads and emulates the tune. It holds `data` exclusive
+while it publishes samples, frames and the mix, and shared while they are read, never while emulating, so a reader of
+what is rendered never waits for the emulator. `rendering` comes before `data`. The length cache's lock is shared to
+find a length and exclusive to keep one; a scan holds none, a cancelled scan is not kept, and a null cache keeps
+nothing.
 
-- A JAM leaves the CPU spinning on itself, as a halted 6510 would, until reset.
-- Indexed addressing makes none of the 6510's dummy reads, which only an I/O
-  register with a read side effect can notice.
-- Interrupts are sampled at the instruction boundary rather than in the
-  penultimate cycle, and `CLI`, `SEI` and `PLP` act without the one-instruction
-  delay. Only cycle-exact raster code notices.
+### A session
 
-## VIC-II
+- **The session's thread** (`run_machine`) reads the file and starts it as a user would, the boot and the load unpaced
+  and silent with one picture in eight shown, then runs a PAL frame at a time, paced by the sound device, or silent by
+  the clock where the device cannot be opened or is lost.
+- **Input** waits for the next frame, and `apply_input` takes it at the frame's start. The joystick's lines are an
+  atomic and its taps are taken by exchange, so a press shorter than a frame is still seen; key changes wait under
+  `input_lock`, up to `C64_SESSION_KEY_QUEUE`, and are copied out and queued on the machine; RESTORE is taken by
+  exchange; the volume is an atomic.
+- **Pictures**: `publish` copies the drawn picture to the published one and numbers it under `frame_lock`, counts it in
+  an atomic, then calls the config's `picture_ready` holding no lock, so a window shows each picture as it comes. A
+  picture left for the window's own timer, which keeps no step with the 50 Hz machine, is at times replaced before it is
+  shown, and the scroll stutters. The callback must be quick, and may only ask its own thread to draw.
+  `c64_session_read_picture` copies under `frame_lock`.
+- **Sound**: `audio_lock` guards only the output's handle, so a stop from any thread can wake the session's thread from
+  a wait on the device. No session lock is taken inside another.
+- **Stopping**: `c64_session_stop` sets the stopping flag, signals the thread's wake event and wakes the output
+  (`pf_audio_output_wake`) under `audio_lock`; it is safe to repeat, from any thread. `c64_session_end` joins the
+  thread.
+- The thread is made by the config's `c64_session_threads`, whose start and join run on the host's thread, or by sys.
+- The host's keys (`c64_host_keys`) are kept on the host's thread. Escape stays the host's, to leave the machine, so
+  RUN/STOP is on Pause and F9.
 
-`vic_render_scanline(s, line)` renders one raster line into
-`machine_state::framebuffer`, 384×272 pixels of packed `0x00RRGGBB`. Rendering
-is opt-in (`set_render_enabled`), so headless use stays cheap.
+### app8bit's threads
 
-`tick_vic` runs each raster line's events as `step_hardware` gives it the
-cycles, counting from the cycle in which RASTER moves on:
+`app/app.h` says who owns each part of `app8_state`. The window's thread reaches the machine too - to open media, for
+the debugger and for the agent's tools - and holds `machine_lock` to do so.
+
+| Guard | What it guards |
+| --- | --- |
+| `machine_lock` | the ROMs, the machine, its picture and a frame's sound, `held`, `last_stop`, and the pacer, whose sink is the sound stream the emulator writes to |
+| `frame_lock` | which of the three frames is being written, ready and read, whether one is fresh, and the screen generation and pending frame notification |
+| an atomic each | the stop and pause flags, a trap's pause and a resume past a breakpoint; the mode, where the arrow keys go, and the overlays; the joystick, its taps and the agent's two joysticks; whether sound plays and why it stopped; a tune's playing and its end, and the media's generation; the frame count |
+| the window's thread alone | opening and closing the sound stream, the held keys, the title's media, the symbols, the snapshots, the agent's waits, the settings |
+
+- **Frames**: the emulator fills the frame at `frame_write` while the window shows the one at `frame_read`, and neither
+  waits for the other. Every frame, the emulator's and the window's own, is captured by `app8_capture_frame_locked`,
+  which copies the picture under `machine_lock` and swaps the write and ready frames under `frame_lock` taken inside
+  it, so `frame_write` changes only while both are held; `app8_take_frame` swaps ready and read under `frame_lock`
+  alone. Where both locks are held, `machine_lock` comes first; nothing is taken inside `frame_lock`.
+- **Posts** ([threads.md](../../dd/docs/threads.md#posting)): `post_frame` reserves a notification under `frame_lock`
+  and posts with the recorded screen generation after releasing the lock. The post carries no payload; `screen_posted`
+  ignores it if the screen has since been shown again. `frame_arrived` clears the pending notification and takes the
+  newest frame and its flags. `screen_refresh` also does this four times a second, so a refused, stale or undelivered
+  post cannot strand a frame or a breakpoint pause.
+- **Currency** ([threads.md](../../dd/docs/threads.md#currency)): File > Open's dialog answers with `APP8_POST_OPEN`,
+  carrying the screen view's generation, and `screen_posted` drops an answer whose generation differs, or a cancelled
+  or empty one. Opening, resetting and ejecting advance the media generation under `machine_lock`, so a new tune
+  cannot end before its generation is set. `frame_arrived` clears the title's media only for the current generation.
+- **The agent's waits** (`app/tools.c`) answer through `ui_agent_call_answer_when`
+  ([apps.md](../../dd/docs/apps.md#agent-mode)). Typed text waits until no autostart is pending; a screen until what it
+  asks for holds - enough frames run, the autostart done, a text shown, a text gone; each tests the machine under
+  `machine_lock`. A held joystick waits for its deadline, and the answer lets it go.
+
+## Timing and accuracy
+
+The machine is a PAL C64: `C64_PAL_CLOCK_HZ` (985,248 Hz), 312 lines of 63 cycles, `C64_PAL_CYCLES_PER_FRAME` (19,656)
+cycles a frame, about 50.12 frames a second. `C64_NTSC_CLOCK_HZ` clocks only an NTSC tune's SID.
+
+- **The CPU runs whole instructions**; `c64_state_step_hardware` then steps CIA1, CIA2 and the VIC-II through the
+  instruction's cycles. The cycles the VIC-II takes the bus for pass for every chip but the CPU, which waits through
+  them.
+- **The VIC-II acts in a cycle's first half**, before the CPU's access in the second. A write to the VIC-II waits in a
+  queue of `C64_VIC_PENDING_WRITES` and lands at the cycle of the instruction's operand access (`bus_delay`); a read of
+  RASTER or $D011 answers as of its cycle.
+
+A line's events, from `src/machine_clock.c`:
 
 | Cycle | Event |
-|---|---|
-| 0 | The raster interrupt is raised if its compare matches the new line |
-| 11, on a bad line | BA falls for the 40 character fetches; VC is loaded from VCBASE and RC cleared |
-| 15 | Each sprite's MCBASE takes its next row; one that has fetched its 21 rows ends its DMA |
-| 35 | Halfway through the character fetches, the line is drawn |
-| 54 | Sprite DMA starts for each enabled sprite whose Y is this line |
-| 57 | The next line's sprites are chosen; after a row's eighth line VCBASE moves on to the next row and the display idles, unless a bad line follows at once |
-| 57, 59, 61, then 0, 2, 4, 6, 8 of the next line | Sprites 0-7 whose DMA is on fetch their pointer from the video matrix as it then stands, and the row the next line shows. A `$D018` store as a line ends, as River Raid's panel makes, comes after sprites 0-2 fetch and, unless BA holds it past them, before 3-7 do |
+| --- | --- |
+| 11 | BA falls for the character fetches; VC is loaded and RC cleared; a bad line steals 40 cycles |
+| 15 | each sprite's MCBASE takes its next row |
+| 35 | halfway through the character fetches, the line is drawn |
+| 54 | sprite DMA turns on at its Y; BA falls for sprite 0 |
+| 57 | RC moves on or the display idles; the sprites for the next line |
 
-It answers the cycles the VIC took the bus for: 40 on a bad line; for sprites
-whose DMA is on, two each and the three as BA falls before them, shared where
-sprites are fetched back to back, each run taken from where BA falls for it.
-Sprites 0-2 are fetched at the end of a line and 3-7 at the start of the next,
-so all eight, in one run, take 19. `step_hardware` charges them to the CPU by
-running the other chips on through them. A frame has bad lines only if DEN was
-set on raster `$30`.
+- **A bad line** is one of $30-$F7 whose low three bits equal YSCROLL, with DEN set on line $30.
+- **Sprites** take 19 bus cycles from cycle 54, in overlapping runs of five: nine on this line and the rest on the next.
+  A sprite's DMA starts only on the line its Y names, so one moved to a line already passed waits for the next frame.
+- **A line is drawn at cycle 35** from the registers as they stand halfway across it, so raster splits work: a change
+  before cycle 35 shows on the whole line, one after it from the next.
+- **The border** leaves rows 51-250 open, or 55-246 with RSEL clear, and covers everything with DEN clear; CSEL clear
+  gives 38 columns, 7 pixels narrower on the left and 9 on the right. There is no border flip-flop, so tricks that open
+  the borders leave them closed.
+- **The CIAs** never drive CNT.
+- **Opcodes** (`c64_opcodes`): the stable undocumented ones run; ANE and LXA use $EE as their constant; SHA, SHX, SHY
+  and TAS AND with the high byte plus one; the NOPs read their operands. A JAM halts with the PC on the opcode until a
+  reset or `c64_machine_set_registers`.
+- **`raw_ram`**, which the suites set in the state, makes a bare 6502 on a flat 64K of RAM, with no banking, I/O or
+  processor port, for CPU test vectors.
 
-The bad lines direct the character display as on the chip: a bad line fetches
-the next 40 cells of the video matrix and colour RAM, which the lines after it
-draw, in the pixel row RC counts, until the next bad line; a line in idle state
-draws the byte at `$3FFF` (`$39FF` with ECM) in black. So a mid-frame YSCROLL
-change - a status panel's, or FLD - moves the rows below it as it moves the bad
-lines. A sprite's DMA starts only on the line its Y names and runs for its 21
-rows, each fetched for two lines when Y-expanded, the sprite shown on the lines
-after: a multiplexer that moves a sprite to a line already passed has it wait,
-unfetched, for the next frame.
+Running:
 
-The raster interrupt is raised when the compare comes to match the line - as
-RASTER moves on, or when `$D011` or `$D012` is written with the current line -
-at most once a line. A CPU access to a VIC register comes in its instruction's
-last cycle, which the chip has yet to run when the instruction executes: a write
-waits in `vic.pending` until `tick_vic` reaches that cycle - after the chip's own
-work in it, and later by any cycles the VIC takes the bus for meanwhile - and
-`$D011` and `$D012` read the raster as it then stands. So a write in a line's
-first half shows on that line, and one in its second half - where a raster
-interrupt reached through the KERNAL makes its first - from the next.
+- `c64_machine_exec` applies the queued keys, steps the tune player, then runs at least the cycles asked, finishing the
+  instruction it ends in.
+- `c64_machine_exec_frame` runs to where RASTER comes round to line 0. Runs of `C64_PAL_CYCLES_PER_FRAME` would each
+  stop a few cycles later in the frame, until the seam between one frame and the next crept down the picture.
+- A plain run takes the debug path, without stopping, while breakpoints, watchpoints, the BRK trap, the trace or the
+  profiler are on (`needs_debug_exec`).
 
-All five graphics modes and all eight sprites are covered: expansion, priority,
-collisions, and an X near `$1F8` showing at the left edge, as the PAL X counter
-wraps. Sprite-background collision uses a per-scanline foreground mask. Every
-fetch goes through the VIC's own view of memory: the character ROM at
-`$1000-$1FFF` of banks 0 and 2, and an Ultimax cartridge's ROMH at
-`$3000-$3FFF`. The borders, 38-column and 24-row too, cover the sprites; an
-invalid mode draws black while its sprites still show and collide.
+## Sound
 
-The registers live in `machine_state::vic.regs`, mirrored through
-`$D000-$D3FF`, with the raster counter, `$D019` latch and `$D01A` mask beside
-them, so `read_vic`/`write_vic` model read-to-clear and write-1-to-acknowledge.
+- The machine makes signed 16-bit mono (`C64_AUDIO_CHANNELS`) at `C64_MIN_SAMPLE_RATE` to `C64_MAX_SAMPLE_RATE`,
+  `C64_DEFAULT_SAMPLE_RATE` by default; its rate survives a reset.
+- The chip has a two-integrator filter and linear DACs, without the 6581's kink; its output is decimated
+  (`C64_SID_DECIMATION`) through a Kaiser-windowed sinc.
+- **Sound off**, as a new machine is: a write to the SID applies at once, and no sound is made. **Sound on**: writes are
+  timed in a queue of `C64_SID_WRITE_QUEUE`, which drops its oldest half when full, and `c64_machine_generate_audio`
+  replays them, once a frame after the run.
+- The chip is clocked only in `c64_machine_generate_audio`, and only while sound is on, so OSC3 ($D41B) and ENV3
+  ($D41C) stand still while it is off. A silent lib64::host session turns sound off; app8bit keeps it on and discards
+  the sound no one hears (`app8_discard_audio_locked`).
+- `c64_machine_set_audio_enabled` brings the chip's clock up to the machine's, so the first `generate_audio` gives one
+  frame. A longer span, after a reset say, is cut to `AUDIO_MAX_CYCLES` rather than narrowed badly. `DD_TOO_SMALL`
+  writes nothing and takes nothing.
+- `c64_machine_set_sid_model` sets the player's model too, for its sub-tunes; a new tune takes its header's.
+- `c64_machine_set_sid_voice_muted` is a listening aid rather than chip state: it survives a reset and a change of tune,
+  and a muted voice keeps running.
 
-Tests pin two conventions: YSCROLL 3 is the neutral position, starting character
-row 0 on raster 51, and a sprite at Y is drawn from raster Y + 1.
+### The tune player
 
-Not emulated:
+`c64_machine_load_sid` resets the machine and copies the tune to its load address. The player's NMI handler ($0334), IRQ
+handler ($0340), full IRQ handler ($0360) and driver ($0390) lie below the text screen; the vectors at $FFFA, $FFFC and
+$FFFE point at the NMI handler, the driver and the full IRQ handler, and those at $0314, $0316 and $0318 at the IRQ,
+the IRQ and the NMI handlers. Songs count from 1: 0 is the header's start song, and a song past the count is the last. A
+CIA tune gets timer $4025 on PAL and $4295 on NTSC; a PAL VBlank tune gets the raster interrupt, and an NTSC one a timer
+of 263 lines of 65 cycles, because the emulated VIC-II is PAL. An NTSC tune's SID is clocked at NTSC. On each run
+`c64_sid_player_step` reads the player's keys: 1-9 select a sub-tune, and X stops the tune. The header is untrusted.
 
-- A line is drawn in one go, from the registers as they stand halfway along it,
-  so a change partway along a line - a split colour, a mid-line mode change -
-  shows on the whole of this line or the next, whichever it is nearer.
-- Stolen cycles are counted where the VIC takes the bus, not placed where the
-  CPU would stop: it loses as many as it would, a bad line's all at once from
-  cycle 11 and the sprites' from where BA falls for each run of fetches, and of
-  the instruction under way only a write still to come waits through them.
-- The bad line condition is tested once a line, at cycle 11, and RC moves on at
-  cycle 57, so a YSCROLL write that makes or cancels a bad line later in the
-  line - FLI's, line crunch's - takes effect on the next.
-- The border is drawn where the window is, not where the chip's flip-flops leave
-  it, so a program cannot open it.
-- A `$D019` collision bit latches whenever a collision register gains a sprite
-  during a line, not only on the first collision after `$D01E` or `$D01F` is
-  read. Only a program that acknowledges `$D019` without reading the collision
-  register can tell.
-- DEN blanks every line on which it is clear, not once at raster `$30`: a game
-  that clears it to blank the screen while loading blanks at once, and a
-  mid-frame DEN effect is not exact. Bad lines do follow the raster-`$30` latch.
+## Media and the LOAD trap
 
-## SID
+`c64_identify` tells a P00, T64, CRT or SID by its signature, and a disk by its size (a D64 of 35, 40 or 42 tracks, a
+D71 or a D81); any other file of at most 65,538 bytes is taken for a PRG, which has no signature.
 
-`src/sid.cpp` is a cycle-driven 6581/8580 model. Its waveform generators, with
-their combined-waveform tables, and its ADSR envelopes follow reSIDfp. Their
-output goes through a two-integrator state-variable filter with each chip's own
-cutoff curve - the 6581's steep, offset S-curve, the 8580's straight line - and
-resonance; the chip's output stage, where the 6581's DC offset makes a `$D418`
-volume write sound as a sample; and the C64's own audio filter, a 16 kHz
-low-pass and a 16 Hz high-pass. A band-limited, two-stage resampler brings the
-chip's 985 kHz output down to the host's rate: 44100 Hz unless
-`set_audio_sample_rate` asks for another, from 8000 to 96000 Hz. Peaks past
-three quarters of full scale are soft-clipped, not wrapped. The chip is a 6581
-unless the host or a tune's header asks for an 8580.
+- **The trap**: there is no IEC bus and no 1541. When the PC reaches the KERNAL's LOAD with a disk held, the KERNAL
+  mapped in and no `raw_ram`, `c64_state_kernal_load` serves the load from the disk image, taking no emulated time. A
+  program that points the LOAD vector at a fastloader of its own is left alone, with no drive for it to talk to.
+- It declines VERIFY, a device other than 8 and an empty name, which the KERNAL's own code then handles. The entry an
+  autostart typed is matched exactly, once: a drive would take the typed name as a pattern another file may match
+  first, or a leading `$` as the directory. Otherwise a name starting with `$` loads the directory, and any other name
+  is a pattern, as LOAD takes one.
+- It writes RAM directly - a load can never be diverted into the I/O area - and rebuilds the banking, since a load may
+  cover $00/$01. It returns through the RTS the caller of LOAD waits on, as the KERNAL does: A 0, status $40, the end
+  address in X/Y and $AE/$AF, carry clear. A file of fewer than 3 bytes is FILE NOT FOUND, with carry set.
+- A secondary address of 0 loads where the caller's X/Y say: the stock KERNAL saves them at $C3/$C4 before it calls the
+  vector, and Pascual's enters the vector with them still live. Any other loads where the file says.
+- **The KERNAL's addresses**: `c64_machine_init` knows Pascual's open KERNAL at 84f96d05 by its hash, and traps its LOAD
+  and its editor's wait at $F0F4 and $E752. Any other KERNAL gets the stock addresses, `C64_STOCK_KERNAL_LOAD` ($F4A5)
+  and `C64_STOCK_EDITOR_WAIT` ($E5CD).
 
-While audio is enabled, register writes are stamped with `clock_ticks`, and
-`generate_audio()` replays them at cycle accuracy over the span since its last
-call, so a host can run a whole frame and *then* ask for its audio without
-losing sub-frame register changes. With audio disabled, writes apply at once and
-no samples are made.
+Starting a program:
 
-### The `.sid` player
+- When the editor waits for a key (`c64_state_editor_waiting`), a program waiting to start is placed: copied, the
+  banking rebuilt, and BASIC's pointers at $2D, $2F and $31 set when it loads at $0801. `c64_start_command` types `SYS`
+  to its address when it loads above $0801, `RUN` when it reaches past BASIC's start, and nothing otherwise. The text
+  is typed a line at a time into the keyboard buffer.
+- Typed text waits for the editor until a deadline: 10 seconds of emulated time from an autostart's cold start, long
+  enough for the KERNAL's, then 5 seconds from each line the editor takes. Text not taken by then is dropped, and past
+  the deadline `c64_machine_autostarting` answers false.
+- `c64_machine_autostart_disk` starts a disk's entry as a user would: the exact name, else a pattern, else the first
+  program for an empty name. It builds `LOAD"name",8,1` and the start command in the scratch, resets the machine with
+  the disk mounted, and types them; a character it cannot type becomes `?`, but the trap still loads the exact entry.
+  `DD_NOT_FOUND` changes nothing; `DD_MALFORMED` for an entry under 3 bytes; `DD_LIMIT` for text past
+  `C64_TYPING_CAPACITY`.
+- `c64_machine_autostart` starts any medium `c64_identify` knows: `DD_UNSUPPORTED` for one it does not, `DD_TRUNCATED`
+  for an empty file. A tape's program starts as a program file does, held where it lies in the tape.
+  `c64_machine_autostart_basic` is the same, but ejects any cartridge before a disk, a tape or a program, and only once
+  the file is accepted. `c64_check_prg` answers `DD_TRUNCATED` without a load address and a byte, and `DD_MALFORMED`
+  for a program past $FFFF.
+- `c64_machine_insert_disk` mounts a disk without starting it; it stays through resets, for `LOAD"$",8`.
 
-`load_sid()` parses the PSID/RSID header, copies the tune image into RAM and
-hand-assembles a driver that calls the tune's `init`, then its `play` from an
-interrupt - a CIA timer or a raster IRQ, as the header's speed word asks. The
-driver and its IRQ and NMI handlers live in `$0334-$03FF`, leaving the text
-screen at `$0400` free. An NTSC tune clocks the SID at NTSC's 1022727 Hz, and
-one timed by the vertical blank plays every 263 × 65 cycles, NTSC's frame, so it
-keeps its pitch and tempo on the PAL machine; `reset()` returns the SID to PAL.
+## Cartridges
 
-That screen is the player's front end. `sid_player_state` (`machine_state.h`)
-keeps the tune image, its metadata and the selected sub-tune, and `exec()`
-repaints the 40×25 display each call: name, author, release, chip, timing,
-elapsed time, the sub-tune row, per-voice level meters from
-`sid_chip::envelope_level()`, and the master volume. It writes screen codes and
-colour nybbles straight into the memory the VIC reads, and re-asserts
-`$D011`/`$D016`/`$D018`/`$D020`/`$D021` and the CIA2 bank bits so a tune that
-programs the VIC cannot blank the display. If the tune image occupies
-`$0400-$07FF`, the screen moves to another free 1 KB page of VIC bank 0.
+- `c64_cart_load` reads a CRT: `DD_TRUNCATED` for an empty image or one too short for its header, `DD_UNSUPPORTED`
+  without the `C64 CARTRIDGE` signature, `DD_MALFORMED` for a header length under the minimum and `DD_TRUNCATED` for
+  one past the image. It reads CHIP packets until one does not fit or there are `C64_CART_MAX_CHIPS`, and answers
+  `DD_TRUNCATED` when none is whole. It parses into a fresh cartridge, taken only when it is valid.
+- A chip's bytes stay in the CRT, and the chip is an offset into them.
+- The hardware types, the `C64_CART_` constants in `src/cartridge.h`, are the normal cartridge and 19 others, from
+  Action Replay to EasyFlash and RGCD.
+- `c64_machine_load_crt` cold-starts the machine with the cartridge in: a normal cartridge through the KERNAL, an
+  Ultimax one from its own reset vector, with the VIC-II fetching the top 4K of ROMH.
+- A reset selects bank 0 and clears EasyFlash's RAM (`c64_cart_reset`).
 
-Input comes from the emulated keyboard matrix, edge-detected against the
-previous frame: `1`-`9` restart the tune on another sub-tune and `X` resets the
-machine. Nothing here is host specific: a host only feeds keys and shows the
-frame buffer, as for any other program.
+## Snapshots
 
-### Monitor hooks
+A snapshot is a header of `SNAPSHOT_HEADER_BYTES` - "C64S", `SNAPSHOT_VERSION`, the trace's capacity, the profiler
+flag and the state's length - then the state up to `dbg`. `c64_machine_snapshot_size` is the same for every machine.
+`c64_machine_save` answers `DD_TOO_SMALL` for a short buffer, with nothing written. `c64_machine_restore` checks, in
+order:
 
-`capture_sid()` answers a `sid_snapshot` without side effects: the last value
-the CPU wrote to each register, since the chip's registers are write-only; each
-voice's live envelope level, which advances only while audio is generated; and
-per-register write counts over the machine's lifetime, so a host diffs two
-snapshots to see what a tune drove in between. `set_sid_voice_muted()` drops a
-voice in `sid_filter::route_voices`, after it has been clocked through
-`output()`, so the waveform generator's state is unchanged and unmuting picks it
-up mid-note. A mute is a listening aid, not chip state: it survives `reset()`
-and a change of tune. `read_sid_tune()` reads a header through the same
-`read_sid_image()` as `load_sid()`, so both accept exactly the same files and
-refuse the rest for the same reason.
+| Check | Fails with |
+| --- | --- |
+| an empty snapshot | `DD_TRUNCATED` |
+| the magic | `DD_UNSUPPORTED` |
+| shorter than the header | `DD_TRUNCATED` |
+| the version | `DD_UNSUPPORTED` |
+| a trace capacity, profiler flag or state length other than the machine's | `DD_MALFORMED` |
+| shorter than the header says | `DD_TRUNCATED` |
+| longer than the header says | `DD_MALFORMED` |
+| `check_state`: the held media's prints | `DD_CHANGED` |
+| `check_state`: each flag, each chip (`c64_cia_fits`, `c64_vic_fits`, `c64_sid_chip_fits`, `c64_cart_fits`), the program's, the typing's and the entry's lengths, the player's bounds | `DD_MALFORMED` |
 
-## CIA
+Then it copies the state in and drops the key queue. A failed restore changes nothing, and the machine keeps its ROMs,
+picture, debugger, trace, profile and media either way. A change to the state's layout bumps `SNAPSHOT_VERSION`; there
+is no migration.
 
-One `cia_chip` struct used twice: CIA1 drives IRQ and CIA2 NMI, the caller
-deciding which line an underflow pulls. It covers timer latch and reload,
-one-shot, the force-load strobe, Timer B counting Timer A underflows, and ICR
-latch/mask/read-to-clear.
+## The debugger
 
-A timer clocked by φ2 underflows when its counter reaches zero; Timer B counting
-Timer A underflows only when its counter passes zero, one count later. A test
-pins that cascade period.
+- **Breakpoints**: up to `C64_MAX_BREAKPOINTS` (`DD_LIMIT` past it), found through a bit for each address; one can be
+  temporary, or ignore a count of hits.
+- **Watchpoints**: up to `C64_MAX_WATCHPOINTS`, each over a range given in either order, for any of reads, writes and
+  changes, with an optional value to match. `c64_debug_rebuild_masks` keeps a bitmap of the pages each kind watches. A
+  change fires only when the value differs; a read watch does not fire on an immediate operand.
+- **Stops**: the first hit ends the run, and `c64_stop_reason` names it: a breakpoint, a watchpoint, BRK, JAM, a raster
+  line, a step done or the cycle limit.
+- **Runs**: `c64_machine_step_instruction`; `c64_machine_step_over` and `c64_machine_step_out` within a cycle limit;
+  `c64_machine_exec_debug` and `c64_machine_exec_frame_debug`, which can skip a breakpoint at the PC to resume from it;
+  `c64_machine_run_to_raster`.
+- **The trace**, a flight recorder of the latest instructions, takes the capacity it is enabled with, held between
+  `C64_TRACE_MIN_CAPACITY` and `C64_TRACE_MAX_CAPACITY` (`DD_LIMIT` past what the config gave the ring); its entries
+  are read oldest first.
+- **The profiler** counts each address's cycles and hits, the run's cycles and instructions, IRQs (their count, cycles
+  and longest), NMIs, and a span from one PC to another, a loop's period when the two are one (its count, shortest,
+  longest, and how many ran past a frame's cycles). It needs `config.profiler` (`DD_UNSUPPORTED` without).
+  `c64_machine_stop_profile` answers `DD_TOO_SMALL` for short tables, stopping nothing, and zeros when nothing ran.
+- **A capture** (`c64_debug_capture`) perturbs nothing: it takes $DC0D, $D019, $D01E and $D01F from the chips' state,
+  since reading $DC0D or a collision register clears it.
 
-CIA1 also carries the keyboard matrix (8 rows × 8 columns, active low, scanned
-in both directions) and the two joystick ports. `keyboard.h` names the matrix's
-keys, a row at a time: `key_positions` answers one position, or two - the left
-shift's first - for a host key the C64 types with shift held (cursor up and
-left, F2-F8 and INST); `key_for_character` finds the key that types a character.
-CIA2 port A selects the VIC bank through its data direction register, so
-undriven lines float high. RESTORE is not in the matrix:
-`machine::press_restore()` pulses the NMI line CIA2's interrupt output shares,
-so it makes no edge while CIA2 holds the line low.
+## app8bit
 
-The time-of-day clocks count tenths, seconds, minutes and hours in BCD, with an
-AM/PM flag, from the 50 Hz mains: CRA bit 7 set divides it by five, clear by
-six, as a CIA expecting 60 Hz does. Reading the hours freezes the read-out until
-the tenths are read; writing the hours stops the clock until the tenths are
-written; with CRB bit 7 set, writes set the alarm instead, which raises ICR
-bit 2 when the time reaches it. A clock is stopped from reset until its tenths
-are first written. Timer A counts φ2 only while CRA bit 5 is clear; counting the
-CNT pin, it holds.
+How app8bit runs its machine; [app.md](app.md) says what it does, [mcp.md](mcp.md) what its agent can do.
 
-Not emulated: writing CIA1's interrupt mask also recomputes the IR flag (ICR
-bit 7), which a 6526 clears only when the ICR is read; CIA2's mask write leaves
-the flag alone. Nothing drives CNT, so a timer counting it never moves.
+- **The start** (`app8_machine_begin`) loads the ROMs and makes a machine with the largest trace and the profiler,
+  which the debugger's traps and profiles use. It lends the machine the picture, runs 3,000,000 cycles silent to boot,
+  then turns sound on at `APP8_SAMPLE_RATE`. The frames start as write 0, ready 1 and read 2, and the pacer on the
+  clock.
+- **A frame** (`emulate_frame`) runs under `machine_lock`. It returns at once when stopping or paused, and applies the
+  joysticks. It runs to the end of the frame, so the picture is a whole one after the boot's odd-length run too:
+  through `c64_machine_exec_frame_debug` while the user has traps set, where a stop pauses the machine and keeps the
+  event, else through `c64_machine_exec_frame`. It passes the sound to the stream, or discards it, and captures the
+  picture, with the debugger's capture outside Play mode, into the write frame and swaps the frames under `frame_lock`
+  (`app8_capture_frame_locked`). It then lets the machine go, counts the frame and posts it.
+- **Sound** (`app8_audio_submit`) asks the stream for room before it generates, because generating moves the SID's
+  clock on and a full stream would lose that frame. If submission fails, `audio_fallback_locked` puts the pacer on
+  the clock and publishes the reason for the window to log. If a long debugger step leaves more samples than the
+  buffer can hold, discarding those samples resyncs the SID clock so the next frame can generate sound.
+- **The pacer** (`app8_pacer_due`): while a stream plays, a frame is due whenever it has room, so the sound card's clock
+  keeps the C64's time, and the thread asks again after 1 ms, since a stream makes room a block at a time at a pace the
+  pacer cannot see. Otherwise frames are due at the PAL rate (`app8_frames_per_second`) by the clock, at most 5 at once,
+  a longer stall dropped rather than caught up. Paused, the thread waits on its wake event 10 ms at a time, and the time
+  it stood still is not caught up. `-test` runs its frames one after another.
+- **The stream** (`app8_audio_start`) opens on the window's thread outside the lock, at `APP8_SAMPLE_RATE` in one
+  channel with `APP8_AUDIO_BLOCKS`; the pacer takes its sink and sets `audio_ok` under `machine_lock`. It opens only
+  for a window someone sees. `app8_audio_stop` clears `audio_ok` first, so a frame that starts meanwhile discards its
+  sound rather than taking the closing stream for a failed one, then stops the stream and puts the pacer back on the
+  clock under `machine_lock`, then closes the stream.
+- **Assembly source** (`open_assembly`) keeps included files in the app's scratch until the debugger copies their text.
+  The assembler uses a separate scratch arena so its restore does not reclaim those files.
 
-## Cartridge
+## Where this lives
 
-`cartridge` parses a `.crt` image into `chip_bank`s and exposes the banked
-ROML/ROMH. Bank switching is per hardware type, driven from the `$DE00-$DFFF`
-I/O window, after which `machine_state` re-derives the page tables. The `/EXROM`
-and `/GAME` lines it reports select 8K, 16K or Ultimax.
-
-The types with a handler are Ocean type 1, Fun Play, Super Games, C64 Game
-System, Dinamic, Magic Desk, Final Cartridge III, Action Replay, Atomic Power,
-Simons' BASIC, Comal 80, Warpspeed, Ross, Westermann, Zaxxon, RGCD and
-EasyFlash, with EasyFlash's 256 bytes of RAM at `$DF00`. Any other type -
-Epyx FastLoad and Final Cartridge I among them, which `cart_type` names - runs
-as a plain cartridge in the mode its header sets. Every CHIP packet is ROM,
-whatever its type field says. A chip smaller than its window repeats through
-it, which is how a 4 KB Ultimax ROM at `$F000` supplies the reset vector, and in
-Ultimax mode the VIC sees ROMH at `$3000-$3FFF` of every bank.
-
-## Disk (device 8)
-
-There is no IEC bus and no 1541: a host-side model serves the KERNAL's own LOAD
-routine.
-
-- `machine::insert_disk()` copies a `.d64`/`.d71`/`.d81` image into
-  `machine_state::disk`, where it survives reset.
-- `cpu_exec` compares the PC with **`$F4A5`** before each fetch: the default
-  target of the LOAD vector at `$0330`, reached by `JMP ($0330)` from `$F49E`,
-  so `$C3`/`$C4` are already set and the top of the stack is the *caller's*
-  return address - a simulated `RTS` is correct.
-- `machine_state::kernal_load()` honours the documented ABI: secondary address 0
-  is a relocating load; success returns carry clear with the end address in
-  `X`/`Y` and `$AE`/`$AF`; failure returns carry set with `A` = 4.
-- It **declines** anything not ours - a verify, a device other than 8, an empty
-  filename - so the ROM's own error handling still runs.
-- `LOAD"$",8` synthesises a listable BASIC directory at `$0801`, and `LOAD"*"`
-  takes the disk's first PRG.
-
-Trapping at the vector's *target* rather than at `$FFD5` is the point: a program
-that installs its own fastloader over `$0330` is deliberately not intercepted
-and gets no disk, since pretending to serve it would misstate what is emulated.
-
-`src/disk.cpp` identifies the format by file size alone and rejects anything not
-exactly sized; every offset then comes from a validated geometry, so a malformed
-image cannot read outside the caller's buffer. The directory is read from its
-first sector - track 18 sector 1, or a 1581's track 40 sector 3 - whatever the
-header's link says, as a drive reads it; a chain that loops, names a sector its
-track does not have or leaves the disk ends there, keeping the entries before
-it. One walk of the directory serves `read_disk_directory` and `read_disk_file`.
-
-A directory keeps each name's PETSCII bytes, and names match them byte for byte,
-so a name holding graphics characters still loads; `to_petscii` makes a name of
-typed text, folding lower case to the upper case a C64 types.
-`name_match::pattern` takes a name as `LOAD` does, `*` and `?` as wildcards and
-an empty name as the first program; `name_match::exact` reads one entry by its
-stored name, its `*` and `?` taken as themselves. `.t64` tape archives read the
-same way: the directory lists every entry in use - the first, when it says it
-uses none, as many archives do - and a file is read from the entries whose data
-the archive holds, cut to that data.
-
-### Starting a program as a user would
-
-`autostart_disk` and `autostart_prg` cold-start the machine and drive it as a
-user at the keyboard would; `autostart` starts any file so - a disk's or a
-tape's entry, a program file, a cartridge or a SID tune, told apart by
-`identify`.
-
-- A disk is inserted and, once the screen editor waits for input at `$E5CD`,
-  `LOAD"name",8,1` is typed a line at a time into the keyboard buffer, then
-  `RUN`, or `SYS` to the load address of a file that loads above BASIC's start.
-- A `.prg`, or a `.p00`'s program, is put in memory as that `LOAD` would put
-  it, once BASIC is ready, then run the same way.
-- A character that cannot be typed between quotes is sent as `?`, but the typed
-  `LOAD` still reads the entry it was typed for: `autostart_disk` keeps the
-  directory's stored name in `machine_state::autostart_entry`, and `kernal_load`
-  reads that entry by its exact name (`name_match::exact`) when the `LOAD` names
-  it as typed. Otherwise a `?` for an untypeable character, or a `*` or `?` in
-  the stored name itself, would be a pattern a file listed earlier might match.
-  A name no entry has is taken as a pattern, as `LOAD` takes one, and no name
-  at all is the first program.
-- Typing the editor has not taken within five seconds is dropped, so a program
-  that has taken over the machine never receives it; a cold start that has not
-  reached the editor in ten seconds is given up the same way. `autostarting()`
-  is true until the last line is typed or dropped, so a host can run those
-  frames as fast as it likes.
-
-Not emulated: SAVE, and a disk file read through `OPEN` and `GET#`; G64 images
-and a tape drive; the time a load takes, since the trap charges no cycles, which
-a loader with a timing watchdog could notice; and a drive's refusal of unclosed
-("splat") files, which load like any other.
-
-## Media and their listing
-
-`identify()` tells files apart as the C64 would: a P00 by `C64File`, a T64 by
-`C64` and a description that says `tape`, a cartridge by `C64 CARTRIDGE`, a disk
-by its size, a tune by `PSID` or `RSID`, and anything else of at most 65,538
-bytes - a C64's memory and a load address - as a PRG, which has no signature.
-`autostart` and `list_media` both start from it, so a file runs as its listing
-shows.
-
-`list_media()` (`src/listing.cpp`) lays a file out as the C64 lists a
-directory: a disk's or a tape's entries as `read_disk_directory` and
-`read_tape_directory` read them, a cartridge as one row by its name, a P00 or a
-PRG as one program. Each row is the size in blocks, the name's whole field in
-quotes and the type, as plain text and as screen codes, with the stored name
-`autostart` takes and whether it runs; at most 512 rows, however long a damaged
-directory runs. The title is the name the image gives itself - a disk's or a
-tape's header, a cartridge's ASCII name in its own case, a P00's - without its
-padding and graphics characters. `draw_listing()` draws the screen codes from
-the character ROM's upper-case and graphics set into pixels in the frame's
-format, graphics characters as the C64 draws them.
-
-## Introspection, debugging and assembly
-
-`capture_debug()` answers a `debug_snapshot` of the CPU, banking, interrupt
-vectors, VIC-II (including all eight sprites), CIA and SID state and a
-disassembly window around the PC. It is strictly side-effect free: latching
-registers are read from the emulated chip state, never through the bus, so a
-debug overlay can never acknowledge an interrupt out from under a program.
-`peek()` reads memory through the current banking or from a named space
-(`cpu`, `ram`, `color`, `vic`, `cia1`, `cia2`, `sid`), the same way; `poke()`,
-`load_ram()` and `set_registers()` mutate state for testing.
-
-Execution debugging (`step_instruction`, `step_over`, `step_out`, `exec_debug`,
-`exec_frame_debug`, `run_to_raster`), breakpoints, read/write/change
-watchpoints, `BRK`/`JAM` traps, the instruction trace ring buffer and the
-per-PC/span cycle profiler all run through a separate debug instantiation of
-`cpu_exec`, so normal emulation keeps zero overhead when none are active.
-`save_snapshot()` and `restore_snapshot()` copy the full hardware state
-independently of active debugger traps.
-
-`include/lib64/assembler.h` (`src/assembler.cpp`), a two-pass 6502 assembler
-over the shared opcode table, and `include/lib64/basic.h` (`src/basic.cpp`),
-a Commodore BASIC V2 tokenizer, are part of the platform-independent public
-API so hosts can assemble `.asm` projects (returning segments, symbols and a
-source-line map) and tokenize `.bas` programs without doing file I/O inside
-`src/`.
-
-## Host library
-
-`host/` builds `lib64::host`, which Diffractor and ImageWalker share, from the
-public headers and libdesktop's `platform` library - not its `ui`, so each host
-keeps its own drawing, menus and keys. CMake makes it only where
-`libdesktop::platform` exists, so the library never depends on it. Its headers
-are `host/include/lib64/host/`, in `namespace lib64::host`.
-
-`session` runs a disk's or a tape's entry, a program or a cartridge live:
-
-- Its thread - `platform::start_thread`'s, unless the host makes its own, as
-  Diffractor's tests do to run it under their scheduler - reads the file and
-  starts it as a user would (`autostart`, with the entry named), runs the boot
-  and the load unpaced and silent, showing one frame in eight, then emulates a
-  PAL frame at a time.
-- While a sound device plays, writing a frame's samples waits for room in its
-  short ring, so the device's clock keeps the C64's time; without one, or once
-  it is lost, the wall clock does.
-- Each finished picture is published whole, into one of two buffers written in
-  turn - one the UI still holds is replaced, not reused - and an optional
-  callback says when, so a host can present it at once.
-- Joystick, key and RESTORE input from the UI thread is latched and applied at
-  the start of the next frame, so a tap shorter than a frame is still seen.
-- `keyboard` maps the host's keys: the arrows and Space are the joystick, Space
-  the space bar too; the C64's other keys are pressed where `key_positions` has
-  them, with its shift for one it types shifted; Page Up is RESTORE, and Pause
-  and F9 RUN/STOP, since Escape is left to the host to leave the machine. As
-  key-ups are not delivered, a key is released once the host's keyboard reports
-  it up.
-
-`sid_tune_render` renders one tune of a `.sid` as a player reads it: mono
-samples at `sid_sample_rate`, kept as they are rendered so going back is a copy,
-with each PAL frame's register values, envelope levels and write counts beside
-them for a monitor, and voice mutes and solos applied as the samples are made.
-`find_sid_tune_length` runs a tune apart, silently and far faster than it plays,
-until its last note dies away or it starts again where it first began to repeat,
-and remembers the answer for the file as it is; `sid_heard_seconds` turns that
-into how long a player presents the tune, and `set_length` ends the render
-there.
-
-## Host application
-
-`app/app.cpp` is a `ui::shell` application linked to libdesktop's `core`,
-`platform`, `render` and `ui` libraries. The shell makes the window, its menu
-bar and the element tree, and offers keys to the menus' accelerators before the
-app; the app makes the content - the C64's picture, its optional raster/sprite
-overlay, the splitter, and either the retro Simple debug panel or the native
-Advanced debugger workbench - and handles drops and splitter input. What runs
-apart from the window - the menus' commands, the frames handed to the UI thread
-- keeps the window's and the content's ids and finds them as it uses them, so
-it never reaches either once it has gone.
-
-The emulator runs on its own thread, a `platform::start_thread` loop that
-emulates one PAL frame at a time, publishes a triple-buffered snapshot and hands
-it to the UI thread as a task. There the snapshot is presented as a view of its
-pixels (`core::packed_view`), which the `ui::surface_element` showing the
-picture copies into a surface it keeps, scaled by whole multiples with point
-sampling: in Play and Simple modes the texture is updated in place and only the
-picture presented again, nothing painted. In Simple mode the retro debug panel,
-drawn with the C64's own character ROM, is a picture of its own; in Advanced
-mode a native `libdesktop` workbench (`ui::tab_view`, syntax-highlighted
-`ui::doc_view`, 64 KiB `ui::hex_view`, telemetry and sprite/VIC cards) sits
-beside the picture, and a translucent `ui::canvas_element` overlay draws raster
-lines and sprite bounding boxes directly over `screen().picture_bounds()`. The
-host mutex only serialises machine control operations against the thread;
-presenting never takes it and never touches the machine.
-
-A `ui::step_pacer` says when the thread's next frame is due:
-
-- While a device plays, it paces by the app's `platform::audio_stream`: a frame
-  whenever the stream has room for another PCM block, so the sound card's clock
-  keeps the C64's time. The stream's bounded block queue is deliberately checked
-  again before `generate_audio()`, so a full ring cannot advance the SID clock
-  and discard that frame.
-- Without a device, or once a stream refuses a block after the capacity check,
-  it keeps the wall clock's time at PAL's frame rate - the clock over a frame's
-  cycles, about 50.12 frames a second - dropping rather than catching up a stall
-  of more than five frames, and the title bar says "(no audio)". A refused block
-  ends audio for the rest of the session.
-- Paused, the thread stands still, and the time it stood is not caught up after.
-
-On a thread of its own rather than in the shell's loop, the emulator runs on
-through a menu, a dialog or a window being dragged, so the app keeps its own
-loop, which only waits for events and for the frames the thread hands over. The
-offscreen `-test` path runs its frames back to back, and pins both refusal paths
-with a small fake `platform::audio_stream`, opening no audio device.
-
-Key presses and releases reach the machine through `ui::app::key_down`,
-`ui::app::key_up` and `machine::queue_key`, at the `key_positions` of the C64
-key the host key stands for, and each `exec()` applies at most one queued change
-per key, so every press and release lasts a whole frame: a frame is emulated in
-a burst of about a millisecond, and writing the matrix directly would lose any
-tap between two bursts - every key the On-Screen Keyboard or a macro tool types.
-Joystick presses are latched the same way until the next frame reads them.
-Losing the keyboard, to another window or an open menu, releases matrix and
-joystick alike. While paused nothing runs a frame, so keys go straight to the
-matrix. RESTORE is a separate NMI pulse.
-
-An agent's session (`-mcp`, [docs/mcp.md](mcp.md) and libdesktop's
-[docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md))
-is served from the same loop, as `platform::pump_events` hands its calls over.
-Its window, out of sight, opens no audio device and reads and writes no
-settings, as `-test`'s does. Twelve domain tools (`c64_open`, `c64_list`,
-`c64_type`, `c64_wait`, `c64_joystick`, `c64_sid`, `c64_step`,
-`c64_run_script`, `c64_debug`, `c64_memory`, `c64_trap` and `c64_snapshot`)
-drive loading, assembly/reload, deterministic stepping, profiling, symbolic
-traps, snapshots and inspection through the same public library API.
-
-## Rules that keep this working
-
-1. `src/` stays platform independent: no `windows.h`, no file access, no
-   libdesktop types and no `wchar_t` in the API. A host reaches it only
-   through `include/lib64/`.
-2. `ram_read`/`ram_write` are the only path to memory; anything that bypasses
-   them bypasses banking and I/O.
-3. Chips advance only from `step_hardware`, and only by cycles actually spent.
-   Never advance a chip out of band.
-4. One source of truth per fact: `clock_ticks` for time, `opcodes[].length` for
-   instruction length, the page tables for banking.
+| File | Symbols |
+| --- | --- |
+| `include/lib64/machine.h` | the machine's API: `c64_config`, `c64_machine_size`, `c64_machine_init`, `c64_machine_exec` |
+| `src/machine_state.h` | `struct c64_machine`, `c64_machine_state` |
+| `src/machine.c` | `layout_for`, `c64_machine_init`, `c64_machine_exec_frame`, `needs_debug_exec`, `push_key`, `c64_machine_save`, `check_state`, `c64_machine_restore` |
+| `src/cpu.c`, `src/opcodes.c` | `c64_cpu_exec`, `c64_cpu_exec_debug`, `c64_opcodes` |
+| `src/machine_clock.c` | `c64_state_step_hardware`, `c64_state_tick_vic`, `c64_vic_fits` |
+| `src/vic.c` | `c64_vic_render_scanline` |
+| `src/machine_bus.c` | `c64_state_reset`, `c64_state_read_vic`, `c64_state_tick_cia`, `c64_cia_fits` |
+| `src/sid.c` | `c64_sid_chip_clock`, `c64_sid_chip_fits` |
+| `src/machine_sid.c` | `c64_machine_load_sid`, `c64_sid_player_step`, `c64_machine_set_audio_enabled`, `c64_machine_generate_audio` |
+| `src/machine_media.c` | `c64_media_hold`, `c64_state_kernal_load`, `c64_state_editor_waiting`, `c64_start_command`, `c64_machine_autostart_disk`, `c64_machine_insert_disk` |
+| `src/disk.c`, `src/listing.c` | `c64_identify`, `c64_read_disk_directory`, `c64_read_tape_directory`, `c64_list_media` |
+| `src/cartridge.c` | `c64_cart_load`, `c64_cart_reset`, `c64_cart_fits` |
+| `src/debug.c` | `c64_debug_capture`, `c64_debug_rebuild_masks`, `c64_debug_on_read`, `c64_debug_record_trace` |
+| `src/roms.c` | `c64_roms_builtin` |
+| `src/sid_render.c`, `src/sid_analysis.c` | `c64_sid_render_load`, `c64_sid_render_read`, `c64_sid_render_close`, `c64_sid_find_length`, `c64_sid_scan_length` |
+| `host/src/session.c` | `c64_session_start`, `run_machine`, `apply_input`, `publish`, `audio_open`, `c64_session_stop`, `c64_session_read_picture` |
+| `app/app.h` | `app8_state` |
+| `app/machine.c` | `app8_machine_begin`, `role_of`, `open_media`, `app8_capture_frame_locked`, `app8_take_frame`, `app8_pacer_due`, `app8_audio_submit`, `app8_audio_start`, `audio_fallback_locked`, `post_frame`, `emulate_frame`, `emulation_thread` |
+| `app/views.c` | `frame_arrived`, `screen_refresh`, `screen_posted` |
+| `app/tools.c` | `wait_take`, `screen_ready` |

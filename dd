@@ -24,7 +24,8 @@ Commands:
   test          Build and run CTest for Debug and Release
   test-debug    Build and run CTest for Debug
   test-release  Build and run CTest for Release
-  run           Build Release and launch app8bit
+  asan          Build isolated sanitizer Debug and run CTest
+  run           Build Release and launch app8bit (CPU default; -gpu or -cpu)
   clean         Remove build directories for this OS
   fmt           Run clang-format on repo sources
   help          Show this help
@@ -57,9 +58,16 @@ case "$cmd" in
     test)         test_cfg debug "$@" && test_cfg release "$@" ;;
     test-debug)   test_cfg debug "$@" ;;
     test-release) test_cfg release "$@" ;;
-    run)          build_cfg release && exec "./bin/app8bit64r" "$@" ;;
+    asan)         test_cfg asan "$@" ;;
+    run)
+        cmake --preset "$os-release" -DLIB64_APPS=ON
+        cmake --build --preset "$os-release" --target app8bit
+        app="./bin/app8bit64r"
+        if [ "$os" != linux ]; then app="$app.app/Contents/MacOS/app8bit64r"; fi
+        exec "$app" "$@"
+        ;;
     clean)        rm -rf "build/x64-linux" "build/$os" ;;
-    fmt)          find include src app tests -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' -o -name '*.mm' \) -print0 2>/dev/null | xargs -0 -r clang-format -i ;;
+    fmt)          find include src host app tests examples -type f \( -name '*.h' -o -name '*.c' \) -exec clang-format -i {} + ;;
     *)
         echo "Unknown command: $cmd" >&2
         echo "" >&2
