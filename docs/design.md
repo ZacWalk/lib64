@@ -201,7 +201,8 @@ cycles a frame, about 50.12 frames a second. `C64_NTSC_CLOCK_HZ` clocks only an 
   them.
 - **The VIC-II acts in a cycle's first half**, before the CPU's access in the second. A write to the VIC-II waits in a
   queue of `C64_VIC_PENDING_WRITES` and lands at the cycle of the instruction's operand access (`bus_delay`); a read of
-  RASTER or $D011 answers as of its cycle.
+  RASTER or $D011 answers as of its cycle. A read that crosses a page takes the extra cycle before it reads, so an indexed read
+  of RASTER that crosses a page answers a cycle later than one that does not.
 
 A line's events, from `src/machine_clock.c`:
 
@@ -221,17 +222,19 @@ A line's events, from `src/machine_clock.c`:
 - **The border** leaves rows 51-250 open, or 55-246 with RSEL clear, and covers everything with DEN clear; CSEL clear
   gives 38 columns, 7 pixels narrower on the left and 9 on the right. There is no border flip-flop, so tricks that open
   the borders leave them closed.
-- **The CIAs** never drive CNT.
+- **The CIAs** never drive CNT. A timer runs the period of its latch; Timer B counting Timer A's underflows underflows
+  on the underflow that takes it to zero. A write to $DC0D/$DD0D that enables a source already latched sets the ICR's
+  bit 7 and interrupts at once, and one that disables the last latched source clears it.
 - **Opcodes** (`c64_opcodes`): the stable undocumented ones run; ANE and LXA use $EE as their constant; SHA, SHX, SHY
-  and TAS AND with the high byte plus one; the NOPs read their operands. A JAM halts with the PC on the opcode until a
-  reset or `c64_machine_set_registers`.
+  and TAS AND with the high byte plus one; the NOPs, immediate ones too, read their operands. A JAM halts with the PC on the opcode, answering
+  neither IRQ nor NMI, until a reset or `c64_machine_set_registers`.
 - **`raw_ram`**, which the suites set in the state, makes a bare 6502 on a flat 64K of RAM, with no banking, I/O or
   processor port, for CPU test vectors.
 
 Running:
 
 - `c64_machine_exec` applies the queued keys, steps the tune player, then runs at least the cycles asked, finishing the
-  instruction it ends in.
+  instruction it ends in. Asked for no cycles, it runs none, on the debug path too.
 - `c64_machine_exec_frame` runs to where RASTER comes round to line 0. Runs of `C64_PAL_CYCLES_PER_FRAME` would each
   stop a few cycles later in the frame, until the seam between one frame and the next crept down the picture.
 - A plain run takes the debug path, without stopping, while breakpoints, watchpoints, the BRK trap, the trace or the
@@ -243,9 +246,10 @@ Running:
   `C64_DEFAULT_SAMPLE_RATE` by default; its rate survives a reset.
 - The chip has a two-integrator filter and linear DACs, without the 6581's kink; its output is decimated
   (`C64_SID_DECIMATION`) through a Kaiser-windowed sinc.
-- **Sound off**, as a new machine is: a write to the SID applies at once, and no sound is made. **Sound on**: writes are
-  timed in a queue of `C64_SID_WRITE_QUEUE`, which drops its oldest half when full, and `c64_machine_generate_audio`
-  replays them, once a frame after the run.
+- **Sound off**, as a new machine is: a write to the SID applies at once, after any still queued, and no sound is made.
+  Turning sound on or off applies the queue at once. **Sound on**: writes are timed, at the instruction's write cycle,
+  in a queue of `C64_SID_WRITE_QUEUE`, which applies its oldest half at once when full, and
+  `c64_machine_generate_audio` replays them, once a frame after the run.
 - The chip is clocked only in `c64_machine_generate_audio`, and only while sound is on, so OSC3 ($D41B) and ENV3
   ($D41C) stand still while it is off. A silent lib64::host session turns sound off; app8bit keeps it on and discards
   the sound no one hears (`app8_discard_audio_locked`).

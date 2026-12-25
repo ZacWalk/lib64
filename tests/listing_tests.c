@@ -607,7 +607,6 @@ static void test_tapes(dd_test* t)
 static void test_cartridges(dd_test* t)
 {
 	static const char* const rows[] = {"33  \"SUPER GAME                      \" CRT"};
-	static const char* const program[] = {"1   \"                \" PRG"};
 	builder crt;
 	const c64_listing* l;
 	b_init(&crt, t);
@@ -626,9 +625,9 @@ static void test_cartridges(dd_test* t)
 	                         row_of(l, 0)->runs != 0,
 	                     "listing: a CRT cartridge is listed once, by its name, and runs", __FILE__, __LINE__);
 	unlist(t, l);
-	/* Cut inside its header, it is no cartridge, and is taken for a program. */
-	(void)dd_test_expect(t, lists_as(t, dd_view_u8_make(crt.p, 40), (row_texts){program, 1}),
-	                     "listing: a cartridge cut inside its header is a program", __FILE__, __LINE__);
+	/* Cut inside its header, its signature still says cartridge: it is truncated, not taken for a program. */
+	DD_EXPECT_STATUS(t, DD_TRUNCATED, list_status(t, dd_view_u8_make(crt.p, 40)));
+	DD_EXPECT_STATUS(t, DD_TRUNCATED, list_status(t, dd_view_u8_make(crt.p, 16)));
 	b_free(&crt);
 }
 

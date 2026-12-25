@@ -166,7 +166,8 @@ typedef struct c64_queued_write
 	int64_t cycle;
 } c64_queued_write;
 
-/* The writes a chip queues for replay, at most C64_SID_WRITE_QUEUE of them: when full, the oldest half is dropped. */
+/* The writes a chip queues for replay, at most C64_SID_WRITE_QUEUE of them: when full, the oldest half takes effect at once and
+   leaves the queue. */
 enum
 {
 	C64_SID_WRITE_QUEUE = 65536
@@ -199,6 +200,8 @@ void c64_sid_chip_set_sampling_parameters(c64_sid_chip* c, double clock_frequenc
 uint8_t c64_sid_chip_read(c64_sid_chip* c, uint16_t offset);
 void c64_sid_chip_write(c64_sid_chip* c, uint16_t offset, uint8_t value, int64_t cycle);
 void c64_sid_chip_write_now(c64_sid_chip* c, uint16_t offset, uint8_t value);
+/* Applies every queued write now, in order, and empties the queue. */
+void c64_sid_chip_flush_writes(c64_sid_chip* c);
 uint8_t c64_sid_chip_envelope_level(const c64_sid_chip* c, uint32_t voice);
 void c64_sid_chip_set_voice_muted(c64_sid_chip* c, uint32_t voice, bool muted);
 bool c64_sid_chip_voice_muted(const c64_sid_chip* c, uint32_t voice);

@@ -780,6 +780,8 @@ void c64_machine_set_audio_enabled(c64_machine* m, bool enabled)
 {
 	c64_machine_state* s = &m->st;
 	s->audio_enabled = enabled;
+	/* The span not yet heard is skipped, so the writes queued within it take effect now, before any later one. */
+	c64_sid_chip_flush_writes(&s->sid);
 	/* Sync the SID's audio clock to the current CPU cycle, so the first generate_audio() call only renders one frame. */
 	s->sid.audio_cycle = s->clock_ticks;
 }

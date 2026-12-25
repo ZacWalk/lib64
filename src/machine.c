@@ -342,6 +342,10 @@ void c64_machine_exec(c64_machine* m, int32_t cycles)
 	{
 		c64_sid_player_step(m);
 	}
+	if (cycles <= 0)
+	{
+		return; /* the debug run reads no budget as no limit, so an empty run must not reach it */
+	}
 	if (needs_debug_exec(&m->st.dbg))
 	{
 		c64_cpu_run_options opts = run_options();
@@ -920,6 +924,10 @@ static const size_t state_bools[] = {
 
 _Static_assert(sizeof(bool) == 1, "a snapshot holds each bool in a byte");
 
+/* A clock no run could reach in ten thousand years of emulation, and far enough from INT64_MAX that a run's budget, a
+   deadline or an interrupt's cycles added to it cannot overflow. */
+static const int64_t clock_limit = INT64_MAX / 8;
+
 /* Whether a snapshot's state can be restored into a machine holding the media now holds: DD_CHANGED for other media,
    DD_MALFORMED for a state no machine's code could have made - a bool that is neither true nor false, a SID model that
    is neither, an index, count, divisor or pipeline outside what the code gives it. Read field by field, so nothing of
@@ -933,6 +941,10 @@ static dd_status check_state(const c64_machine_state* now, dd_view_u8 state)
 	uint16_t program_load;
 	uint32_t typing_len;
 	uint8_t entry_len;
+	int64_t clock;
+	int64_t instructions;
+	int64_t deadline;
+	int64_t audio_cycle;
 
 	/* Zeroed first, as the field readers' values are, so nothing is read that a take did not write. */
 	memset(media, 0, sizeof media);
@@ -957,6 +969,16 @@ static dd_status check_state(const c64_machine_state* now, dd_view_u8 state)
 	program_load = c64_field_u16(state, offsetof(c64_machine_state, program_load));
 	typing_len = c64_field_u32(state, offsetof(c64_machine_state, typing_len));
 	entry_len = c64_field_u8(state, offsetof(c64_machine_state, autostart_entry_len));
+	clock = c64_field_i64(state, offsetof(c64_machine_state, clock_ticks));
+	instructions = c64_field_i64(state, offsetof(c64_machine_state, instruction_count));
+	deadline = c64_field_i64(state, offsetof(c64_machine_state, typing_deadline));
+	audio_cycle = c64_field_i64(state, offsetof(c64_machine_state, sid) + offsetof(c64_sid_chip, audio_cycle));
+	if (clock < 0 || clock > clock_limit || instructions < 0 || instructions > clock_limit || deadline < 0 ||
+	    deadline > 2 * clock_limit || audio_cycle < 0 || audio_cycle > 2 * clock_limit ||
+	    (player.active && (player.start_ticks < 0 || player.start_ticks > clock)))
+	{
+		return DD_MALFORMED;
+	}
 	if (media[C64_MEDIUM_PROGRAM].len > (uint64_t)C64_RAM_SIZE - (uint64_t)program_load ||
 	    typing_len > (uint32_t)C64_TYPING_CAPACITY || entry_len > sizeof now->autostart_entry ||
 	    !c64_cart_fits(&cart, media[C64_MEDIUM_CART].len) ||

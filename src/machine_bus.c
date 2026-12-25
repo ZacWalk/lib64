@@ -562,6 +562,30 @@ uint8_t c64_state_read_cia1(c64_machine_state* s, uint16_t address)
 	}
 }
 
+/* A write to $DC0D/$DD0D sets (bit 7 set) or clears the mask bits it names. The ICR's bit 7 then says whether a
+   latched source is enabled, so a source enabled after its flag latched interrupts at once, as on the 6526. */
+static void cia_write_icr_mask(c64_cia* c, uint8_t value)
+{
+	if ((value & 0x80) != 0)
+	{
+		c->icr_mask = (uint8_t)(c->icr_mask | (value & 0x1F));
+	}
+	else
+	{
+		c->icr_mask = (uint8_t)(c->icr_mask & ~(value & 0x1F));
+	}
+	c->timer_a_int_enabled = (c->icr_mask & 0x01) != 0;
+	c->timer_b_int_enabled = (c->icr_mask & 0x02) != 0;
+	if ((c->icr_data & c->icr_mask & 0x1F) != 0)
+	{
+		c->icr_data |= 0x80;
+	}
+	else
+	{
+		c->icr_data &= 0x7F;
+	}
+}
+
 void c64_state_write_cia1(c64_machine_state* s, uint16_t address, uint8_t value)
 {
 	const uint32_t reg = address & 0x0Fu;
@@ -589,24 +613,7 @@ void c64_state_write_cia1(c64_machine_state* s, uint16_t address, uint8_t value)
 	case 0x0A:
 	case 0x0B: c64_state_write_tod(&s->cia1, reg - 8, value); break;
 	case 0x0D:
-		if ((value & 0x80) != 0)
-		{
-			s->cia1.icr_mask = (uint8_t)(s->cia1.icr_mask | (value & 0x1F));
-		}
-		else
-		{
-			s->cia1.icr_mask = (uint8_t)(s->cia1.icr_mask & ~(value & 0x1F));
-		}
-		s->cia1.timer_a_int_enabled = (s->cia1.icr_mask & 0x01) != 0;
-		s->cia1.timer_b_int_enabled = (s->cia1.icr_mask & 0x02) != 0;
-		if ((s->cia1.icr_data & s->cia1.icr_mask & 0x1F) != 0)
-		{
-			s->cia1.icr_data |= 0x80;
-		}
-		else
-		{
-			s->cia1.icr_data &= 0x7F;
-		}
+		cia_write_icr_mask(&s->cia1, value);
 		c64_state_update_irq_line(s);
 		break;
 	case 0x0E:
@@ -687,16 +694,7 @@ void c64_state_write_cia2(c64_machine_state* s, uint16_t address, uint8_t value)
 	case 0x0A:
 	case 0x0B: c64_state_write_tod(&s->cia2, reg - 8, value); break;
 	case 0x0D:
-		if ((value & 0x80) != 0)
-		{
-			s->cia2.icr_mask = (uint8_t)(s->cia2.icr_mask | (value & 0x1F));
-		}
-		else
-		{
-			s->cia2.icr_mask = (uint8_t)(s->cia2.icr_mask & ~(value & 0x1F));
-		}
-		s->cia2.timer_a_int_enabled = (s->cia2.icr_mask & 0x01) != 0;
-		s->cia2.timer_b_int_enabled = (s->cia2.icr_mask & 0x02) != 0;
+		cia_write_icr_mask(&s->cia2, value);
 		c64_state_update_nmi(s);
 		break;
 	case 0x0E:
@@ -841,7 +839,8 @@ void c64_state_sid_write(c64_machine_state* s, uint16_t reg, uint8_t value)
 	++s->sid_writes[offset];
 	if (s->audio_enabled)
 	{
-		c64_sid_chip_write(&s->sid, offset, value, s->clock_ticks);
+		/* The write lands on the instruction's write cycle, not its first. */
+		c64_sid_chip_write(&s->sid, offset, value, s->clock_ticks + s->bus_delay);
 	}
 	else
 	{
@@ -949,7 +948,9 @@ void c64_state_tick_cia(c64_machine_state* s, c64_cia* c, int32_t cycles, bool i
 			{
 				c->timer_b_counter -= timer_a_underflows;
 				bool underflowed = false;
-				while (c->timer_b_counter < 0)
+				/* Its period is its latch, counted in Timer A's underflows, as the clock-counted timers' is in
+				   cycles. */
+				while (c->timer_b_counter <= 0)
 				{
 					underflowed = true;
 					if ((c->crb & 0x08) != 0)

@@ -484,6 +484,11 @@ dd_status c64_list_media(dd_view_u8 file, dd_arena* scratch, dd_pack* pack, cons
 	{
 		status = list_tape(file, scratch, kind, pack, out);
 	}
+	else if (kind == C64_MEDIA_CARTRIDGE && file.len < (size_t)C64_CRT_HEADER_SIZE)
+	{
+		/* Its signature says cartridge, but it is cut inside its header. */
+		status = DD_TRUNCATED;
+	}
 	else if (kind == C64_MEDIA_CARTRIDGE)
 	{
 		/* A cartridge is one item however many ROM banks it holds, so it is listed once, by name. */

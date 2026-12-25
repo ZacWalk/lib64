@@ -487,6 +487,14 @@ static void env_reset(c64_env* e)
 	e->next_state = ENV_RELEASE;
 }
 
+/* Steps the exponential counter, which the period resets long before it fills a byte; kept to one so that no state
+   can run it past its type. */
+static bool env_count_exponential(c64_env* e)
+{
+	e->exponential_counter = (e->exponential_counter + 1) & 0xFF;
+	return e->exponential_counter == e->exponential_counter_period;
+}
+
 static void env_clock(c64_env* e)
 {
 	e->env3 = e->envelope_counter;
@@ -541,7 +549,7 @@ static void env_clock(c64_env* e)
 			e->exponential_counter = 0;
 			e->envelope_pipeline = 2;
 		}
-		else if (e->counter_enabled && (++e->exponential_counter == e->exponential_counter_period))
+		else if (e->counter_enabled && env_count_exponential(e))
 		{
 			e->exponential_pipeline = e->exponential_counter_period != 1 ? 2 : 1;
 		}
@@ -1212,13 +1220,27 @@ uint8_t c64_sid_chip_read(c64_sid_chip* c, uint16_t offset)
 	return c->bus_value;
 }
 
+void c64_sid_chip_flush_writes(c64_sid_chip* c)
+{
+	for (uint32_t i = 0; i < c->write_count; ++i)
+	{
+		chip_apply_register_write(c, c->write_queue[i].offset, c->write_queue[i].value);
+	}
+	c->write_count = 0;
+}
+
 void c64_sid_chip_write(c64_sid_chip* c, uint16_t offset, uint8_t value, int64_t cycle)
 {
-	/* Bound the queue in case a host enables audio but never drains it. */
+	/* Bound the queue in case a host enables audio but never drains it. The older half takes effect at once, in
+	   order, so that no later write is overtaken by an earlier one. */
 	const uint32_t max_queued = C64_SID_WRITE_QUEUE;
 	if (c->write_count >= max_queued)
 	{
 		const uint32_t half = max_queued / 2;
+		for (uint32_t i = 0; i < half; ++i)
+		{
+			chip_apply_register_write(c, c->write_queue[i].offset, c->write_queue[i].value);
+		}
 		memmove(&c->write_queue[0], &c->write_queue[half], (max_queued - half) * sizeof c->write_queue[0]);
 		c->write_count = max_queued - half;
 	}
@@ -1231,6 +1253,8 @@ void c64_sid_chip_write(c64_sid_chip* c, uint16_t offset, uint8_t value, int64_t
 
 void c64_sid_chip_write_now(c64_sid_chip* c, uint16_t offset, uint8_t value)
 {
+	/* A write that takes effect now must not be overtaken later by one queued before it. */
+	c64_sid_chip_flush_writes(c);
 	chip_apply_register_write(c, (uint8_t)(offset & 0x1F), value);
 }
 
@@ -1386,12 +1410,21 @@ static bool wave_fits(dd_view_u8 chip, size_t wave)
 }
 
 /* An envelope generator at env in a chip's bytes: its states each one of the three, the rates it indexes adsr_table by
-   within it, its exponential periods those env_set_exponential_counter gives, and its pipelines no longer than
+   within it and the rate it counts to one of the table's, its LFSR within its 15 bits and its exponential counter
+   within its byte, its exponential periods those env_set_exponential_counter gives, and its pipelines no longer than
    env_clock and env_write_control load them. */
 static bool env_fits(dd_view_u8 chip, size_t env)
 {
 	const size_t rates = sizeof adsr_table / sizeof adsr_table[0];
+	const uint16_t rate = c64_field_u16(chip, env + offsetof(c64_env, rate));
+	bool rate_known = false;
+	for (size_t i = 0; i < rates; ++i)
+	{
+		rate_known = rate_known || adsr_table[i] == rate;
+	}
 	return c64_fields_are_bools(chip, env, (c64_offset_list){env_bools, sizeof env_bools / sizeof env_bools[0]}) &&
+	       rate_known && c64_field_u16(chip, env + offsetof(c64_env, lfsr)) <= 0x7FFF &&
+	       i32_within(c64_field_i32(chip, env + offsetof(c64_env, exponential_counter)), 0, 0xFF) &&
 	       i32_within(c64_field_i32(chip, env + offsetof(c64_env, state)), ENV_ATTACK, ENV_RELEASE) &&
 	       i32_within(c64_field_i32(chip, env + offsetof(c64_env, next_state)), ENV_ATTACK, ENV_RELEASE) &&
 	       (size_t)c64_field_u8(chip, env + offsetof(c64_env, attack)) < rates &&
